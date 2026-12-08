@@ -118,7 +118,11 @@ async function _reportKernelFailure(self, kernelCommand, wstpError,
     const buttons = ['Show Details'];
     const pathIssue = diag.cause === 'not-installed' || diag.cause === 'custom-path-missing';
     if (pathIssue) buttons.push('Open Settings');
-    if (diag.cause === 'license') {
+    if (diag.cause === 'license' && diag.sub === 'license-seats') {
+        self.kernelStatusString = 'error';
+        applyKernelOfflineUI(self);
+        buttons.push('Retry', 'Language Server Settings');
+    } else if (diag.cause === 'license') {
         // A licence failure is persistent until the user repairs activation or
         // MathPass. Mark it as an error (not unresolved) so notebook visibility
         // does not trigger Wolfbook's automatic launch loop.
@@ -137,6 +141,8 @@ async function _reportKernelFailure(self, kernelCommand, wstpError,
         if (choice === 'Show Details') _diagChannel.show(true);
         else if (choice === 'Open Settings') {
             vscode.commands.executeCommand('workbench.action.openSettings', 'wolfbook.systemKernel');
+        } else if (choice === 'Language Server Settings') {
+            vscode.commands.executeCommand('workbench.action.openSettings', 'wolfbook.lsp.serverEnabled');
         } else if (choice === 'Open Licensing Folder') {
             const candidates = diag.mathPassCandidates || [];
             const selected = candidates.find(c => c.exists)
@@ -507,6 +513,33 @@ async function _trackKernelProcess(self) {
 
 
 
+// Kernel processes that are DIRECT children of this extension host and were
+// started from `kernelCommand` (the addon forks them in launch mode).
+function _launchChildPids(kernelCommand) {
+    if (process.platform === 'win32') return new Set();
+    try {
+        const out = require('child_process').execFileSync('ps', ['-axo', 'pid=,ppid=,command='],
+            { encoding: 'utf8', timeout: 3000 });
+        const pids = new Set();
+        for (const line of out.split('\n')) {
+            const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
+            if (m && Number(m[2]) === process.pid && m[3].includes(kernelCommand) && /-linkconnect|-wstp/.test(m[3])) pids.add(Number(m[1]));
+        }
+        return pids;
+    } catch (_) { return new Set(); }
+}
+
+// Kill kernel children that appeared during a failed activation. Never touches
+// a process that existed before the launch (other kernels of this window).
+function _reapLaunchOrphans(kernelCommand, before) {
+    const reaped = [];
+    for (const pid of _launchChildPids(kernelCommand)) {
+        if (before.has(pid)) continue;
+        try { process.kill(pid, 'SIGKILL'); reaped.push(pid); } catch (_) {}
+    }
+    return reaped;
+}
+
 async function launchKernel(self, WstpSession) {
     if (self._shutdownPromise) await self._shutdownPromise;
     if (self._shutdownBlockedReason) throw new Error(self._shutdownBlockedReason);
@@ -635,7 +668,38 @@ async function launchKernel(self, WstpSession) {
         // deciding factor is which addon was bundled, and a listen-mode build
         // is the only one that exposes a link name. A launch-mode Linux build
         // (or a future unified addon) therefore keeps working untouched.
-        const _rawSession = new WstpSession(kernelCommand, { interactive: true });
+        // Launch-mode addons used to fork the kernel AND block in WSActivate inside
+        // the constructor, on the JS thread: a kernel that never connected (licence
+        // seat, licence server, activation) froze the whole extension host — every
+        // kernel and every agent in the window (2026-12-06: 1.8 h). Addons with
+        // activate() connect on a worker thread with a deadline instead.
+        let _rawSession;
+        if (typeof WstpSession.prototype?.activate === 'function') {
+            const _timeoutMs = Math.max(10, Number(vscode.workspace.getConfiguration('wolfbook')
+                .get('kernel.launchTimeoutSeconds', 120)) || 120) * 1000;
+            const _childrenBefore = _launchChildPids(kernelCommand);
+            _rawSession = new WstpSession(kernelCommand, { interactive: true, deferActivate: true });
+            self._activatingSession = _rawSession;
+            try {
+                await _rawSession.activate(_timeoutMs);
+            } catch (activateErr) {
+                // The forked kernel never connected: it is still running and may hold
+                // a licence seat. It is our direct child, so reap it by parentage.
+                const reaped = _reapLaunchOrphans(kernelCommand, _childrenBefore);
+                lifecycleLog.record('launch.activate-failed', { ...lifecycleDetails(self),
+                    reason: activateErr?.timedOut ? 'timeout' : 'error', code: String(reaped.length) });
+                throw new Error(activateErr?.timedOut
+                    ? `The Wolfram kernel did not connect within ${_timeoutMs / 1000} s ` +
+                      '(typically waiting for a licence seat, the licence server, or product activation). ' +
+                      `The window stayed responsive; ${reaped.length ? 'the stuck kernel process was stopped' : 'no stuck process was found'}. ` +
+                      'Check Wolfbook Kernel Diagnostics, free a seat (close other kernels), then retry.'
+                    : `Kernel link failed to start: ${activateErr?.message || activateErr}`);
+            } finally {
+                if (self._activatingSession === _rawSession) self._activatingSession = null;
+            }
+        } else {
+            _rawSession = new WstpSession(kernelCommand, { interactive: true });
+        }
         let _listenLink = null;
         try {
             const _n = _rawSession.linkName;
@@ -915,6 +979,11 @@ function quitKernel(self, reason = 'requested') {
         try { self._caffeinateProc.kill(); } catch (_) {}
         self._caffeinateProc = null;
     }
+    // A launch still waiting for its kernel to connect: cancel the activation
+    // (the worker thread backs out of WSActivate) and let launchKernel reap it.
+    if (!self.session && self._activatingSession) {
+        try { self._activatingSession.beginClose(); } catch (_) {}
+    }
     const session=self.session;
     if (session) {
         self.kernelStatusString='stopping';
@@ -967,7 +1036,7 @@ function finishShutdown(self) {
 
 // ---------------------------------------------------------------------------
 
-module.exports = {
+module.exports = { _launchChildPids, _reapLaunchOrphans,
     launchKernel,
     quitKernel,
     _connectionFailure,

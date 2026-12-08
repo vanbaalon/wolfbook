@@ -44,10 +44,11 @@ test('LSP setup is dormant until first requested launch and coalesces simultaneo
     const start=source.indexOf('    const lspLifecycle =');
     const end=source.indexOf('    // Register the .wslide',start);
     const scope={_startLanguageServer:null,_activeLspLifecycle:null,_windowClosing:false,context:{subscriptions:[]},
+        _usesWolframLsp:false,
         kernelManager:{_entries:new Map()},config:{get:()=>true},lspcommand:['kernel'],
         require:()=>({createLspLifecycle:(client,options)=>require('../../syntax/lsp-lifecycle').createLspLifecycle(client,{...options,setTimer:()=>{timers++;return 1;},clearTimer(){}})}),
         client:{start:async()=>{starts++;},onNotification:()=>{notifications++;},outputChannel:{appendLine(){}}}};
-    vm.runInNewContext(source.slice(start,end),scope);
+    vm.runInNewContext('if (true) {\n'+source.slice(start,end),scope);
     assert.equal(starts,0);assert.equal(timers,0);
     await Promise.all([scope._startLanguageServer(),scope._startLanguageServer()]);
     assert.equal(starts,1);assert.equal(timers,1);assert.equal(notifications,1);

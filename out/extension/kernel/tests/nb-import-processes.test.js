@@ -25,7 +25,8 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
         args: ['-e', 'setInterval(() => {}, 1000)', '--'],
     };
     const payload = [{ index: 0, boxSource: 'RowBox[{"x"}]' }];
-    const opts = { key: 'same-notebook', notebook: '/tmp/same.nb', runner, timeoutMs: 80 };
+    const licenseProbe = async () => ({ok: true, licenseValid: true, maxProcesses: 2, availableProcesses: 1});
+    const opts = { key: 'same-notebook', notebook: '/tmp/same.nb', runner, licenseProbe, timeoutMs: 80 };
     const first = kernelAssist.refineCells(payload, opts);
     const second = kernelAssist.refineCells(payload, opts);
     await delay(25);
@@ -38,7 +39,7 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
     // Cancellation is bounded and removes the child from the registry.
     const controller = new AbortController();
     const cancelled = kernelAssist.refineCells(payload, {
-        key: 'cancelled-notebook', notebook: '/tmp/cancelled.nb', runner,
+        key: 'cancelled-notebook', notebook: '/tmp/cancelled.nb', runner, licenseProbe,
         timeoutMs: 10000, signal: controller.signal,
     });
     await delay(25);

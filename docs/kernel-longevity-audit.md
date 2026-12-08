@@ -271,3 +271,55 @@ with SHA-256 verification and backups under
 `$TMPDIR/wolfbook-live-w2m9vtz0/issue-installed-backup/manifest.json`.
 No research window was reloaded. Installed fixes take effect when its extension
 host next starts. Source changes remain uncommitted; no release was published.
+
+
+## October 31: language-server licence capacity
+
+The optional built-in Wolfram language server checks `-licenseinfo` after the
+first requested notebook kernel is ready. It preserves one free process slot by
+default, skips startup when capacity is unknown, and coalesces concurrent checks.
+No trial evaluation process is launched for this decision. A single-process
+licence therefore runs notebook evaluation without an additional LSP kernel.
+Capacity exhaustion keeps the WSTP safety gate but offers Retry and LSP settings,
+without activation-repair advice. Disabling LSP no longer skips slide registration
+or the rest of activation.
+
+Validation: 198/198 suites passed. A separate VS Code development host used a
+simulated one-process capacity response for the LSP gate while notebook startup
+still used the real licence preflight and a real Wolfram 15.0.1 kernel. Opening
+the window started no kernel. Evaluation launched PID 14681 with no LSP; an MCP
+restart replaced it with PID 15010, still without LSP. Two disposable notebooks
+then evaluated successfully through the same process. Closing the window removed
+the owned kernel and host. This is not an end-to-end test on a customer's actual
+single-process entitlement. Evidence: `$TMPDIR/wolfbook-live-licence-vmqehkm9/`.
+
+### Optional import kernels and graphics
+
+The remaining extra-kernel paths were `.nb` graphics rasterisation and input
+refinement. Both now share the LSP's metadata-only capacity policy: never launch
+on a one-process licence, even with its sole slot free; skip full, unknown or
+failed capacity checks. LSP's zero-reserve setting cannot override the
+one-process rule. Import helpers probe and execute the same configured kernel,
+instead of probing one installation and allowing wolframscript to select another.
+Cached pictures survive a skipped batch. Uncached pictures remain placeholders;
+approximate input remains readable. Closing a notebook/window while checking
+capacity invalidates the pending helper launch.
+
+Validation: 199/199 kernel/extension suites and 39/39 import model cases passed,
+plus syntax checks on all changed JavaScript. A separate VS Code development host
+used a test-only one-process metadata response for optional services. Both import
+helpers skipped before any evaluation and after a real notebook kernel started;
+LSP stayed off even with reserve zero. Three cells (process count, a sine plot,
+and process count plus arithmetic) succeeded through PID 23767. The plot produced
+a 30,878-byte SVG and started MathematicaServer 24014; `$LicenseProcesses` stayed
+at one before and after. Closing the window removed host 23535 and both owned
+Wolfram processes. This is observed behaviour on the local Wolfram installation,
+not proof of front-end licensing behaviour on every customer's entitlement.
+
+A second development-host run tested the allowed path with a simulated spare
+seat: the real configured kernel rendered an imported graphic to PNG and refined
+input to `x`, and both helpers exited. Repeating with one-process capacity reused
+the cached PNG without launching a kernel and skipped refinement. The test-only
+probe overrides are outside the repository and are not deployed. Evidence:
+`$TMPDIR/wolfbook-live-optional-xvezcdzy/`; suite log:
+`/tmp/wolfbook-optional-capacity-tests.log`.

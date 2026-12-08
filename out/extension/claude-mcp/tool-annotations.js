@@ -41,7 +41,7 @@ const TOOL_CLASS = {
     wolfbook_remote_checkpoint: 'A', wolfbook_selectKernel: 'A', wolfbook_setTarget: 'A',
     wolfbook_cancelOperation: 'A',
     wolfbook_editCell: 'D', wolfbook_deleteCell: 'D', wolfbook_kernelControl: 'D',
-    wolfbook_kernelManager: 'D',
+    wolfbook_kernelManager: 'D', wolfbook_scratch: 'D',
     // ── running code ─────────────────────────────────────────────────────
     wolfbook_evaluateExpression: 'X', wolfbook_runCell: 'X', wolfbook_runCells: 'X',
     wolfbook_debugCell: 'X', wolfbook_selfTest: 'X',

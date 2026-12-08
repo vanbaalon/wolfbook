@@ -1,4 +1,8 @@
 'use strict';
+
+// A worker window whose heartbeat (written every 5 s by its own event loop) is
+// older than this is treated as frozen: calls into it fail fast.
+const WORKER_UNRESPONSIVE_MS = 45000;
 // ---------------------------------------------------------------------------
 // Wolfbook MCP Server
 // Exposes Wolfram notebook tools to MCP clients. Runs inside the VS Code
@@ -18,6 +22,7 @@ const http   = require('http');
 const crypto = require('crypto');
 const path   = require('path');
 const fs     = require('fs');
+const os     = require('os');
 const {AgentSessions}=require('./agent-sessions');
 const {canonicalPath,scopedPath,kernelAllowed,kernelPreference,scopeError}=require('../kernel/agentScope');
 const { setMcpCallActive } = require('../tools/shared');
@@ -1172,6 +1177,36 @@ class WolframMCPServer {
                     inputSchema: { type: 'object', properties: {detail:{type:'boolean'},global:{type:'boolean',description:'Show all windows in their original order; default ranks repository recommendations first.'}}, required: [] },
                 });
                 tools.push({
+                    name: 'wolfbook_scratch',
+                    description: profile === 'economy' ?
+                        'Disposable headless kernel for this session: no notebook, own state, auto-targeted.' :
+                        'Start a disposable HEADLESS kernel owned by this session — no notebook or file needed — and target it. ' +
+                        'evaluateExpression, operationStatus, getResult, inspectSymbols, lookupSymbol and kernelControl (abort/restart ' +
+                        'affect only this kernel) then work as usual, with operation ids as receipts. Survives MCP reconnects. ' +
+                        'action="dispose" stops it; an unused one is shut down after wolfbook.kernels.idleShutdownMinutes. ' +
+                        'Prefer it over wolfscript/wolframscript fallbacks.',
+                    inputSchema: profile === 'economy' ? {
+                        type: 'object',
+                        properties: {
+                            action: { type: 'string', enum: ['start', 'dispose', 'list'] },
+                            label: { type: 'string' }, new: { type: 'boolean' }, kernel_id: { type: 'string' },
+                            client_id: { type: 'string' }, notebook: { type: ['boolean', 'string'] },
+                        },
+                        required: [],
+                    } : {
+                        type: 'object',
+                        properties: {
+                            action: { type: 'string', enum: ['start', 'dispose', 'list'], description: 'Default start (reuses this session\'s scratch kernel unless new:true).' },
+                            label: { type: 'string', description: 'Kernel label, e.g. "routeA-szego".' },
+                            new: { type: 'boolean', description: 'Start an additional scratch kernel even if this session has one.' },
+                            kernel_id: { type: 'string', description: 'dispose: which scratch kernel (default: all of this session\'s).' },
+                            client_id: { type: 'string', description: 'Window to host the kernel (default: this hub\'s window).' },
+                            notebook: { type: ['boolean', 'string'], description: 'Also create a receipt notebook bound to the scratch kernel (not shown in the editor), so cell tools work too. true = ~/.wolfbook/scratch/<label>-<time>.wb, or give a path.' },
+                        },
+                        required: [],
+                    },
+                });
+                tools.push({
                     name: 'wolfbook_setTarget',
                     description: profile === 'economy' ?
                         'Declare working_directory and sharing, resume with resume_token, or set/clear notebook and kernel targets.' :
@@ -1267,6 +1302,8 @@ class WolframMCPServer {
                         structuredContent: { ok: true, state: 'completed', code: 'ok', message: 'Connected Wolfbook windows.', data: { clients } },
                         isError: false };
                 }
+
+                if (name === 'wolfbook_scratch') return this._handleScratch(rawArgs || {}, sessionId);
 
                 // ── Synthetic: wolfbook_setTarget ────────────────────────────
                 if (name === 'wolfbook_setTarget') {
@@ -1606,6 +1643,8 @@ class WolframMCPServer {
             leaseTimer: null,
             startedAt: Date.now(),
             kernelId: dispatchedParams.arguments?.kernel_id || this._sessionTargets.get(sessionId)?.kernelId || null,
+            // Window the call is aimed at (for the "that window is frozen" diagnosis).
+            clientId: initialClientId || this._sessionTargets.get(sessionId)?.clientId || null,
         };
 
         const isBackground = dispatchedParams.arguments?.wait_mode === 'async';
@@ -1659,7 +1698,7 @@ class WolframMCPServer {
         }
 
         this._renewOperationLease(operation);
-        return this._operationStillRunningResult(operation, inline.note);
+        return this._operationStillRunningWithStatus(operation, inline.note);
     }
 
     /** Reconnect requires an explicit resume token, never clientInfo.name. */
@@ -1793,7 +1832,7 @@ class WolframMCPServer {
         const settled = await this._waitForOperation(operation, this._operationWaitMs);
         if (!settled) {
             this._renewOperationLease(operation);
-            return this._operationStillRunningResult(operation);
+            return this._operationStillRunningWithStatus(operation);
         }
 
         this._forgetOperation(operationId);
@@ -1821,7 +1860,7 @@ class WolframMCPServer {
         if (transportOp) {
             this._renewOperationLease(transportOp);
             const settled = await this._waitForOperation(transportOp, waitSeconds * 1000);
-            if (!settled) return this._operationStillRunningResult(transportOp);
+            if (!settled) return this._operationStillRunningWithStatus(transportOp);
             this._forgetOperation(operationId);
             if (transportOp.status === 'rejected') throw transportOp.error;
             return this._boundResult(transportOp.result, transportOp.name, transportOp.kernelId, sessionId);
@@ -1904,6 +1943,63 @@ class WolframMCPServer {
                 () => { clearTimeout(timer); resolve(true); }
             );
         });
+    }
+
+    /**
+     * The kernel registry's view of a running operation (same id), or null.
+     * Bounded: a slow or dead window must not delay the reply.
+     */
+    async _peekKernelOperation(operationId, kernelId) {
+        const parse = result => {
+            if (!result || this._isUnknownOperationResult(result)) return null;
+            const text = (result.content || []).map(part => String(part?.text ?? part?.value ?? '')).join('');
+            try { return JSON.parse(text); } catch (_) { return null; }
+        };
+        const probe = async () => {
+            const local = parse(await this._invokeLocalOperationStatus(operationId, 0, false, kernelId || undefined));
+            if (local) return local;
+            for (const worker of this._workers.values()) {
+                try {
+                    const found = parse(await this._invokeWorker(worker.port, 'wolfbook_operationStatus', {
+                        operation_id: operationId, include_progress: false, wait_seconds: 0,
+                        ...(kernelId ? { kernel_id: kernelId } : {}) }));
+                    if (found) return found;
+                } catch (_) {}
+            }
+            return null;
+        };
+        return Promise.race([probe().catch(() => null), new Promise(resolve => setTimeout(() => resolve(null), 1500))]);
+    }
+
+    /**
+     * "Still running", plus what the kernel has said so far: messages that arrived
+     * mid-run and a pending abort. Agents polling a long evaluation used to see a
+     * bare "still running" while the kernel had been emitting N::meprec for minutes.
+     */
+    async _operationStillRunningWithStatus(operation, note = null) {
+        const base = this._operationStillRunningResult(operation, note);
+        const frozen = operation.clientId && operation.clientId !== this._ownClientId
+            ? this._unresponsiveWorkerError(null, operation.clientId) : null;
+        if (frozen) {
+            base.content[0].text = `⚠ ${frozen.message}\n\n${base.content[0].text}`;
+            base.structuredContent = { ...base.structuredContent, code: 'worker-unresponsive', attention: frozen.message };
+            return base;
+        }
+        let snap = null;
+        try { snap = await this._peekKernelOperation(operation.id, operation.kernelId); } catch (_) {}
+        if (!snap) return base;
+        let text = base.content[0].text;
+        if (snap.abort_requested) {
+            text = text.replace('It has not been aborted.',
+                'An abort was requested but the kernel has not stopped yet (abort pending).');
+        }
+        if (snap.attention) text = `${snap.attention}\n\n${text}`;
+        base.content[0].text = text;
+        base.structuredContent = { ...base.structuredContent,
+            ...(snap.attention ? { attention: snap.attention } : {}),
+            ...(snap.messages ? { messages: snap.messages } : {}),
+            ...(snap.abort_requested ? { abort_requested: snap.abort_requested } : {}) };
+        return base;
     }
 
     _operationStillRunningResult(operation, note = null) {
@@ -2022,6 +2118,104 @@ class WolframMCPServer {
     }
 
     /** Handle wolfbook_setTarget: validate, check conflicts, then persist per-session target. */
+    /** Run a tool in a given window (own or worker) and return its text. */
+    async _invokeToolIn(clientId, name, input) {
+        if (!clientId || clientId === this._ownClientId) {
+            const tool = this._tools.get(name);
+            if (!tool) throw new Error(`Tool unavailable: ${name}`);
+            const result = await tool.invoke({ input, skipConfirm: true },
+                { isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }) });
+            return (result?.content || []).map(p => String(p.value ?? p.text ?? '')).join('');
+        }
+        const worker = this._workers.get(clientId);
+        if (!worker) throw new Error(`Unknown client: ${clientId}`);
+        const result = await this._invokeWorker(worker.port, name, input);
+        if (result?.isError) throw new Error((result.content || []).map(p => p.text).join(' '));
+        return (result?.content || []).map(p => String(p.text ?? p.value ?? '')).join('');
+    }
+
+    /**
+     * Disposable headless kernels. Not tied to any notebook: the kernel is created
+     * unbound, owned by this agent session (by label and record), and becomes the
+     * session target, so kernel tools work exactly as with a notebook kernel.
+     * Deliberately NOT stopped when the MCP session ends — reconnects are common
+     * and would wipe its state; dispose explicitly, or the idle reaper removes it
+     * (an unbound kernel is removed, not just shut down).
+     */
+    async _handleScratch(args, sessionId) {
+        this._scratch ||= new Map();   // sessionId -> [{clientId, kernelId, label, createdAt}]
+        const action = args.action || 'start';
+        const mine = this._scratch.get(sessionId) || [];
+        const reply = data => ({ isError: data.ok === false, structuredContent: data,
+            content: [{ type: 'text', text: data.text || JSON.stringify(data, null, 2) }] });
+        if (action === 'list') return reply({ ok: true, scratch: mine });
+        if (action === 'dispose') {
+            const victims = args.kernel_id ? mine.filter(k => k.kernelId === args.kernel_id) : mine;
+            if (args.kernel_id && !victims.length) return reply({ ok: false, code: 'not-owned',
+                text: `Kernel ${args.kernel_id} is not a scratch kernel of this session; nothing was stopped.` });
+            const done = [];
+            for (const k of victims) {
+                try { await this._invokeToolIn(k.clientId, 'wolfbook_kernelManager', { action: 'stop', kernel_id: k.kernelId }); done.push(k.kernelId); }
+                catch (e) { done.push(`${k.kernelId} (${e.message})`); }
+            }
+            this._scratch.set(sessionId, mine.filter(k => !victims.includes(k)));
+            const t = this._sessionTargets.get(sessionId);
+            if (t?.kernelId && victims.some(k => k.kernelId === t.kernelId)) this._sessionTargets.delete(sessionId);
+            return reply({ ok: true, disposed: done, text: `Disposed scratch kernel(s): ${done.join(', ') || '(none)'}. State is gone.` });
+        }
+        if (action !== 'start') return reply({ ok: false, code: 'bad-action', text: 'action must be start, dispose or list.' });
+        const clientId = args.client_id || this._ownClientId;
+        let entry = !args.new && mine.find(k => k.clientId === clientId);
+        if (entry) {
+            const live = this._buildClientList().find(c => c.clientId === clientId)?.kernels?.some(k => k.kernel_id === entry.kernelId);
+            if (!live) { this._scratch.set(sessionId, mine.filter(k => k !== entry)); entry = null; }
+        }
+        let created = false;
+        if (!entry) {
+            const agent = (this._sessionClientNames.get(sessionId) || 'agent').replace(/[^\w.-]+/g, '-').slice(0, 24);
+            const label = String(args.label || `scratch-${agent}-${(mine.length + 1)}`).slice(0, 60);
+            const text = await this._invokeToolIn(clientId, 'wolfbook_kernelManager',
+                { action: 'create', label, acknowledge_resource_cost: true });
+            let kernelId = null;
+            try { kernelId = JSON.parse(text).kernel_id; } catch (_) { kernelId = (/"kernel_id":\s*"(k-[0-9a-f]+)"/.exec(text) || [])[1]; }
+            if (!kernelId) return reply({ ok: false, code: 'create-failed', text: `Could not start a scratch kernel: ${text.slice(0, 400)}` });
+            entry = { clientId, kernelId, label, createdAt: new Date().toISOString() };
+            this._scratch.set(sessionId, [...mine, entry]);
+            created = true;
+        }
+        // A worker publishes its new kernel on its next heartbeat (≤ 5 s).
+        let target = null;
+        for (let i = 0; i < 8; i++) {
+            try { target = this._handleSetTarget({ client_id: entry.clientId, kernel_id: entry.kernelId }, sessionId); }
+            catch (e) { target = { isError: true, error: e }; }
+            if (!target?.isError) break;
+            await new Promise(r => setTimeout(r, 1000));
+        }
+        if (target?.isError) return reply({ ok: false, code: 'target-failed', kernel_id: entry.kernelId,
+            text: `Scratch kernel ${entry.kernelId} started but could not be targeted; pass kernel_id="${entry.kernelId}" explicitly.` });
+        // Optional receipt notebook: makes the cell tools (insertCells, runCell, …)
+        // usable on the scratch kernel, without opening anything in the editor.
+        let notebookPath = null, notebookNote = '';
+        if (args.notebook) {
+            const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
+            notebookPath = typeof args.notebook === 'string' ? args.notebook
+                : path.join(os.homedir(), '.wolfbook', 'scratch', `${entry.label}-${stamp}.wb`);
+            try {
+                if (typeof args.notebook !== 'string') fs.mkdirSync(path.dirname(notebookPath), { recursive: true });
+                await this._invokeToolIn(entry.clientId, 'wolfbook_newNotebook',
+                    { path: notebookPath, kernel_id: entry.kernelId, reveal: false, target: false });
+                this._handleSetTarget({ client_id: entry.clientId, notebook: notebookPath, kernel_id: entry.kernelId }, sessionId);
+                entry.notebook = notebookPath;
+                notebookNote = ` Receipt notebook: ${notebookPath} (targeted; cell tools work).`;
+            } catch (e) { notebookNote = ` Receipt notebook could not be created (${e.message}); the kernel works without it.`; notebookPath = null; }
+        }
+        return reply({ ok: true, created, client_id: entry.clientId, kernel_id: entry.kernelId, label: entry.label, notebook: notebookPath,
+            text: `${created ? 'Started' : 'Re-targeted'} headless scratch kernel ${entry.label} (${entry.kernelId}) in ${entry.clientId}. ` +
+                'It is now this session\'s target: evaluateExpression, operationStatus, getResult, inspectSymbols and kernelControl ' +
+                'work without a notebook, and abort/restart affect only this kernel. Operation ids are receipts. ' +
+                'Dispose with wolfbook_scratch action="dispose"; an unused scratch kernel is shut down automatically.' + notebookNote });
+    }
+
     _handleSetTarget(args, sessionId = 'mcp') {
         this._pruneWorkers();
         let declaration=null;
@@ -2189,7 +2383,37 @@ class WolframMCPServer {
         }
     }
 
+    /**
+     * Seconds since a worker window's own event loop last wrote its registry
+     * heartbeat (every 5 s), or null if unknown. A live PID with a stale heartbeat
+     * is a FROZEN extension host — on 2026-12-06 a kernel launch blocked in the
+     * addon's synchronous WSActivate froze one window for 1.8 h, and every call
+     * routed into it (three agents, three kernels, aborts included) hung with it.
+     */
+    _workerHeartbeatAgeMs(workerPort, clientId = null) {
+        try {
+            const entry = require('./registry').listAlive().find(w =>
+                (workerPort && w.workerPort === workerPort) || (clientId && w.clientId === clientId));
+            return entry?.ts ? Date.now() - Number(entry.ts) : null;
+        } catch (_) { return null; }
+    }
+
+    _unresponsiveWorkerError(workerPort, clientId = null) {
+        const age = this._workerHeartbeatAgeMs(workerPort, clientId);
+        if (age == null || age <= WORKER_UNRESPONSIVE_MS) return null;
+        const id = clientId || [...this._workers].find(([, w]) => w.port === workerPort)?.[0] || `port ${workerPort}`;
+        const err = new Error(`Window ${id} has not responded for ${Math.round(age / 1000)} s: its VS Code extension host is ` +
+            'blocked (typically a kernel launch waiting for a licence seat, or a hung WSTP call). Calls into it cannot run ' +
+            'until it recovers. Reload that window, or work in another window/kernel. Its kernels are not forgotten.');
+        err.code = 'WORKER_UNRESPONSIVE';
+        return err;
+    }
+
     _invokeWorker(workerPort, name, args) {
+        // Fail fast instead of queueing behind a frozen window (no timeout below:
+        // long tool calls are legitimate, a dead event loop is not).
+        const frozen = this._unresponsiveWorkerError(workerPort);
+        if (frozen) return Promise.reject(frozen);
         return new Promise((resolve, reject) => {
             const body = JSON.stringify({ name, arguments: args });
             const req  = http.request({
@@ -2274,7 +2498,7 @@ class WolframMCPServer {
         return matches;
     }
 
-    async _dispatchPaper(name, args) {
+    async _dispatchPaper(name, args, sessionId = null) {
         const started = Date.now();
         const { paperWindowInfo, selectPaperClient } = require('./paper-routing');
         this._pruneWorkers();
@@ -2295,7 +2519,10 @@ class WolframMCPServer {
         if (owner && args.client_id && args.client_id !== owner.clientId) {
             return fail('transaction-client-mismatch', { client_id: owner.clientId, remedy: 'Apply through the owning client, or omit client_id.' });
         }
-        const selected = selectPaperClient(clients, args.file, owner?.clientId || args.client_id);
+        // The session's own window breaks ties (same file name open in two windows,
+        // or a relative path that exists in several workspaces).
+        const preferred = sessionId ? this._sessionTargets?.get(sessionId)?.clientId || null : null;
+        const selected = selectPaperClient(clients, args.file, owner?.clientId || args.client_id, preferred);
         if (selected.length !== 1) return fail(owner ? 'transaction-client-unavailable' : args.client_id ? 'unknown-client' : 'ambiguous-paper-client', {
             candidates: (selected.length ? selected : clients).map(c => ({ client_id: c.clientId, workspaceRoots: c.workspaceRoots || [], paperFiles: c.paperFiles || [] })),
             remedy: 'Pass an explicit client_id and file. No notebook target was used.',

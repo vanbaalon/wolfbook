@@ -160,6 +160,9 @@ For files and shell commands use your own tools; never write `.wb`/`.evsnb`/`.vs
 ## Cancelling work
 
 - `wolfbook_cancelOperation(operation_id, mode:"abort")` targets one queued or running operation and always settles its registry record.
+- Read `outcome`: `aborted` (stopped — its result is unusable), `abort-pending` (the kernel is in code that
+  ignores aborts; the operation is reported `aborted` once it stops), or `already-finished` (nothing was aborted).
+  A later `wolfbook_operationStatus` of an aborted operation shows `state:"aborted"` and an `ABORTED` attention line.
 - `mode:"discard-result"` never interrupts the kernel; it abandons only the future result, so the kernel may remain busy.
 - `wolfbook_kernelControl(action:"abort")` is for the evaluation currently dispatched to the kernel. Use it for kernel-wide recovery, not queued-operation bookkeeping.
 - If cancellation says the kernel state is uncertain, poll `wolfbook_status` before starting more work.
@@ -242,6 +245,18 @@ Grid[{{"Absolute", absoluteResidual},
 - Use `wolfbook_status` (side-effect-free), never `wolfbook_inspectSymbols`, to check busy state without touching WSTP.
 - Print output, message tags, and any changing `progress_symbol` appear as
   sequence-numbered bounded progress in `wolfbook_operationStatus`.
+- **Read the `attention` line first.** Status replies for a running operation lead with
+  `⚠ N kernel messages so far …` as soon as the kernel emits one. A message mid-run
+  (N::meprec, NIntegrate::slwcon, Power::infy, …) almost always means the result will be
+  wrong: abort, fix the code, and re-run rather than waiting for it. Aim for message-free
+  evaluations; `expect:{freeOfMessages:true}` makes that a checked condition.
+- For long or exploratory runs pass `abort_on_messages:["*"]` (or specific names such as
+  `["N::meprec","NIntegrate::*"]`) to evaluateExpression / insertCells / editCell / runCell(s):
+  the kernel is aborted at the first matching message and the reply starts with it, instead
+  of computing a wrong result for minutes.
+- Poll with a real wait (`wait_seconds` 30–300). Re-polling a running operation within 5 s
+  is slowed down automatically; the call still returns at once on completion or on a new
+  message. Source is not echoed back unless you pass `include_source:true`.
 - New evaluation calls reject while busy by default and never silently preempt existing work.
 
 ## Reading unopened Mathematica notebooks virtually

@@ -755,6 +755,7 @@ async function activate(context) {
     kernelManager = new KernelManager(context, {
         experimental: config.get('kernels.experimentalIsolation', false),
         maximum: config.get('kernels.maximum', 3),
+        retainUnusedDays: config.get('kernels.retainUnusedDays', 7),
         newNotebookDefaultSlot: config.get('kernels.defaultForNewNotebooks', ''),
         labelAllocator: reserveKernelLabel,
         labelReleaser: releaseKernelLabel,
@@ -946,7 +947,10 @@ async function activate(context) {
             const local = kernelManager.get(kernel.kernel_id);
             if (local) local.controller._controller.label = controllerLabel(kernel);
         }
-        const descriptors = topology.filter(kernel => Number(kernel.ownerPid) !== process.pid && kernel.workerPort);
+        // Only kernels that exist: another window's OFFLINE slots used to be imported
+        // here and shown as idle (≈75 phantom "idle" kernels against 17 processes).
+        const descriptors = topology.filter(kernel => Number(kernel.ownerPid) !== process.pid && kernel.workerPort
+            && kernel.lifecycle !== 'offline');
         const liveIds = new Set(descriptors.map(item => item.kernel_id));
         for (const descriptor of descriptors) {
             try {
@@ -1022,6 +1026,26 @@ async function activate(context) {
             if (event.selected) await _stopUnattachedKernel(event.notebook);
         }));
     const _remoteControllerTimer = setInterval(_syncRemoteKernelControllers, 1500);
+    // Idle kernel shutdown (wolfbook.kernels.idleShutdownMinutes, 0 = off).
+    const _idleReaperTimer = setInterval(() => {
+        const minutes = vscode.workspace.getConfiguration('wolfbook').get('kernels.idleShutdownMinutes', 60);
+        // Kernels another window has a notebook bound to are never reaped here.
+        let attachedElsewhere = new Set();
+        try {
+            const own = new Set([...kernelManager._entries.values()].filter(e => !e.remote).map(e => e.id));
+            for (const w of _listLiveWindows() || []) {
+                if (Number(w.pid) === process.pid) continue;
+                for (const b of w.kernelBindings || []) if (own.has(b.kernel_id) && (b.notebooks || []).length) attachedElsewhere.add(b.kernel_id);
+            }
+        } catch (_) { return; }   // cannot see other windows: do not reap blind
+        kernelManager.reapIdle({ idleMinutes: minutes, isExternallyAttached: e => attachedElsewhere.has(e.id) }).then(reaped => {
+            for (const r of reaped) {
+                try { require('./utils/kernel-lifecycle-log').record('idle.shutdown', { kernelId: r.id, reason: r.action, state: String(r.idleMinutes) }); } catch (_) {}
+                console.log(`[Wolfbook Kernels] ${r.action === 'removed' ? 'Removed' : 'Shut down'} idle kernel ${r.label} (${r.id}) after ${r.idleMinutes} min`);
+            }
+        }).catch(() => {});
+    }, 60000);
+    context.subscriptions.push({ dispose: () => clearInterval(_idleReaperTimer) });
     setTimeout(_syncRemoteKernelControllers, 250);
     context.subscriptions.push({ dispose: () => clearInterval(_remoteControllerTimer) });
     const _resolveController = (input = {}) => {
@@ -3124,14 +3148,15 @@ async function activate(context) {
     ]);
 
     let enabled = config.get("lsp.serverEnabled", true);
-    if (!enabled) {
-        return;
-    }
+    // Disabling the optional server must not skip slide registration or the
+    // remaining activation cleanup below.
+    if (enabled) {
     // Resolve the LSP kernel separately: the WSTP kernel may be the Wolfram Engine
     // Player which doesn't support stdio mode. resolveLSPKernel() falls back to
     // the first stdio-capable kernel found on this machine (e.g. Wolfram 3.app).
     const lspKernel = extensionKernel.resolveLSPKernel();
     let lspcommand = config.get("advanced.lsp.command", ["lspKernel"]);
+    const _usesWolframLsp = lspcommand[0] === "lspKernel";
     let lspLog = config.get("advanced.lsp.ServerLogDirectory", "Off");
     // Set lspcommand to use standalone LSP app.
     // Use the default option to launch LSPServer
@@ -3404,6 +3429,10 @@ async function activate(context) {
     // LSP owns a separate Wolfram process. Start it only once a requested
     // kernel launch succeeds, never just because a window/notebook opens.
     const lspLifecycle = require('./syntax/lsp-lifecycle').createLspLifecycle(client, {
+        beforeStart: () => !_usesWolframLsp || require('./syntax/lsp-license').canStartLanguageServer(lspKernel, {
+            reserve: config.get('lsp.reserveKernelSeats', 1),
+            log: message => client.outputChannel.appendLine(message),
+        }),
         warnSlow: config.get("timeout_warning_enabled", true),
         log: message => client.outputChannel.appendLine(message),
         onReady: () => {
@@ -3437,6 +3466,7 @@ async function activate(context) {
     _startLanguageServer = () => _windowClosing ? Promise.resolve() : lspLifecycle.start();
     if ([...kernelManager._entries.values()].some(entry => !entry.remote && entry.controller.kernelStatusString === 'resolved')) {
         _startLanguageServer();
+    }
     }
 
     // Register the .wslide custom editor provider

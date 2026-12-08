@@ -82,8 +82,32 @@ slots are restored even when their count exceeds the recommendation, but stay
 dormant until a user or agent requests evaluation (or explicitly starts or
 restarts one). Opening a window, opening a notebook, and selecting an existing
 kernel do not launch processes. The separate language-server process also waits
-for the first successful kernel start, so its completions and diagnostics become
-available then.
+for the first successful kernel start, then checks licence capacity. By default
+it preserves one free process slot for evaluation (`wolfbook.lsp.reserveKernelSeats: 1`).
+A one-process licence therefore runs the notebook kernel without LSP; a
+two-process licence keeps the other slot available for evaluation. If capacity
+cannot be confirmed, the optional LSP stays off. Built-in completion and
+highlighting remain available. Explicit custom LSP commands manage their own
+capacity; the automatic check applies to the built-in Wolfram server.
+
+Set `wolfbook.lsp.serverEnabled: false` and reload the window to disable its
+separate process completely. Set `wolfbook.lsp.reserveKernelSeats: 0` only when
+you intentionally want the optional LSP to take the last free slot on a
+multi-process licence. A one-process licence always keeps the built-in LSP off. These
+settings do not increase the licence's process limit. Several notebooks can
+share one existing kernel without requiring extra seats; they then share its
+definitions and execution queue. A seat-limit error means capacity is occupied,
+not that activation or MathPass needs repair.
+
+The legacy `.nb` import graphics and text-refinement helpers also check capacity
+before launching. Both stay off on one-process licences, even when the only slot
+is currently free; full or unknown capacity also skips these optional helpers.
+Cached imported pictures remain visible. Uncached imported pictures keep their
+placeholders, and approximate input text remains readable; save an editable copy
+and evaluate its cells using the notebook kernel to regenerate outputs. Ordinary
+cell graphics already render through that same kernel. Wolfram may start its
+front-end rendering service for image export; this is not a second notebook
+kernel, and the capacity check does not change that service's licensing behaviour.
 
 Explicit notebook paths/kernel IDs/window IDs outrank routing recommendations.
 Choosing another window does not inject the old notebook or kernel into it.

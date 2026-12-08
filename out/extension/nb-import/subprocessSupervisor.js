@@ -72,14 +72,26 @@ function terminate(child, graceMs = 750) {
     return promise;
 }
 
+// Include capacity checks in cancellation: a notebook/window can close before
+// the asynchronous check returns, when no child exists to terminate yet.
+let requestEpoch = 0;
+const cancelledKeys = new Map();
+function captureRequest(key) {
+    const epoch = requestEpoch, version = cancelledKeys.get(key);
+    return () => epoch === requestEpoch && version === cancelledKeys.get(key);
+}
+
 function terminateKey(key) {
     if (!key) return Promise.resolve([]);
+    cancelledKeys.set(key, (cancelledKeys.get(key) || 0) + 1);
     return Promise.all([...active.values()]
         .filter(record => record.key === key)
         .map(record => terminate(record.child)));
 }
 
 function dispose() {
+    requestEpoch++;
+    cancelledKeys.clear();
     for (const record of active.values()) signalTree(record.child, 'SIGKILL');
     active.clear();
 }
@@ -93,4 +105,4 @@ function snapshot() {
 // Covers normal extension-host shutdown in addition to the VS Code Disposable.
 process.once('exit', dispose);
 
-module.exports = { spawn, terminate, terminateKey, dispose, snapshot, signalTree };
+module.exports = { spawn, terminate, terminateKey, dispose, snapshot, signalTree, captureRequest };

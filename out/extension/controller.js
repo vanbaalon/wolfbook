@@ -313,6 +313,13 @@ class WolframNotebookKernel {
         this.executionQueue = new notebook_kernel_1.ExecutionQueue();
         this.arbiter        = new KernelArbiter();
         this.operations     = new OperationRegistry();
+        // abort_on_messages: the registry decides (first matching message), the
+        // arbiter sends the same abort as kernelControl, scoped to that operation
+        // so a different agent's evaluation is never hit (operation-mismatch).
+        this.operations.setAutoAbortHandler(op => this.arbiter?.abort?.(this, {
+            operationId: op.id, requestedBy: 'abort_on_messages',
+            reason: op.abortRequested?.reason || 'abort_on_messages',
+        }));
         this.selectedNotebooks = new Set();
         this._quitKernelTimer  = null;
 
@@ -869,7 +876,7 @@ class WolframNotebookKernel {
                         } catch (openErr) {
                             // Fallback: if kernel returned a bad path, still open content directly.
                             const fallback = await this.session.evaluate(
-                                `ToString[Out[${info.outN}], InputForm]`,
+                                `Wolfbook\`Private\`wbOutText[${info.outN}]`,
                                 { interactive: false }
                             );
                             const text = (fallback?.result?.type === 'string' && fallback.result.value)
@@ -927,7 +934,7 @@ class WolframNotebookKernel {
                             try {
                                 doc = await vscode.workspace.openTextDocument(targetUri);
                             } catch (_) {
-                                const fallback = await this.session.evaluate(`ToString[Out[${txtInfo.outN}], InputForm]`, { interactive: false });
+                                const fallback = await this.session.evaluate(`Wolfbook\`Private\`wbOutText[${txtInfo.outN}]`, { interactive: false });
                                 const text = (fallback?.result?.type === 'string' && fallback.result.value) ? fallback.result.value : `(could not retrieve Out[${txtInfo.outN}])`;
                                 doc = await vscode.workspace.openTextDocument({ content: text, language: 'wolfram' });
                             }

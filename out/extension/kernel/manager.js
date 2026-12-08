@@ -38,6 +38,10 @@ class KernelManager {
         for (const [notebook, slotKey] of this._bindings) {
             if (String(slotKey).startsWith('k-')) this._bindings.delete(notebook);
         }
+        // Kernel hygiene. A saved slot unused for retainUnusedDays is dropped at
+        // restore (with its bindings), so dead per-notebook kernels stop piling up.
+        this.retainUnusedDays = Number.isFinite(Number(options.retainUnusedDays)) ? Number(options.retainUnusedDays) : 7;
+        this.prunedSlots = [];
         this._nextLabel = 1;
         this._toolTargets=new AsyncLocalStorage();
         this._allocating=0;
@@ -96,6 +100,63 @@ class KernelManager {
         return !this.bindingFor(notebook) && (this.hasNotebookBinding(notebook) || !!this.newNotebookDefaultSlot);
     }
     get size() { return this._entries.size; }
+
+    /** A kernel that can actually run something now: has a process (or is the default). */
+    isLive(entry) {
+        if (!entry) return false;
+        if (entry.isDefault) return true;
+        if (entry.remote) return !entry.ownerUnavailable;
+        const lifecycle = entry.controller?.arbiter?.status?.(entry.controller)?.lifecycle
+            || (entry.controller?.kernelStatusString === 'resolved' ? 'idle' : 'offline');
+        return lifecycle !== 'offline';
+    }
+    liveEntries() { return [...this._entries.values()].filter(entry => this.isLive(entry)); }
+
+    /**
+     * Stop idle kernels nobody is using. A local, non-default kernel that is not
+     * busy, has no notebook selected in VS Code, and has seen no operation for
+     * idleMinutes is shut down: its slot is kept (offline, relaunched on demand)
+     * if a notebook is bound to it, otherwise the kernel is removed entirely.
+     * Returns [{ id, label, action: 'quit'|'removed', idleMinutes }].
+     */
+    async reapIdle({ idleMinutes = 60, now = Date.now(), isExternallyAttached = () => false } = {}) {
+        const reaped = [];
+        let poolChanged = false;
+        for (const entry of [...this._entries.values()]) {
+            if (entry.remote || entry.isDefault) continue;
+            const saved = this._savedPool.find(item => item.slotKey === entry.slotKey);
+            const status = entry.controller?.arbiter?.status?.(entry.controller) || {};
+            const selected = entry.controller?.selectedNotebooks?.size || 0;
+            const ops = entry.operations?._items ? [...entry.operations._items.values()] : [];
+            const lastOp = ops.reduce((t, op) => Math.max(t, op.endedAt || 0,
+                ['pending', 'running'].includes(op.state) ? now : (op.startedAt || 0)), 0);
+            if (status.busy || selected > 0) entry.lastActivityAt = now;
+            entry.lastActivityAt = Math.max(entry.lastActivityAt || entry.createdAt || now, lastOp,
+                Number(entry.controller?.kernelMetadata?.startedAt) || 0);
+            if (!this.isLive(entry)) continue;
+            if (saved && now - (saved.lastUsedAt || 0) > 3600e3) { saved.lastUsedAt = now; poolChanged = true; }
+            if (!(idleMinutes > 0) || status.busy || selected > 0 || entry.isDefault
+                || entry.slotKey === this.newNotebookDefaultSlot) continue;
+            // Bound to a notebook in ANOTHER window: that window's bindings are not in
+            // this._bindings, so the kernel would look unbound and be removed outright.
+            if (isExternallyAttached(entry)) { entry.lastActivityAt = now; continue; }
+            const idleMs = now - entry.lastActivityAt;
+            if (idleMs < idleMinutes * 60e3) continue;
+            const bound = [...this._bindings.values()].includes(entry.slotKey);
+            try {
+                if (bound) {
+                    await entry.controller?.quitKernel?.('idle-shutdown');
+                    reaped.push({ id: entry.id, label: entry.label, action: 'quit', idleMinutes: Math.round(idleMs / 60e3) });
+                } else {
+                    await this.stop(entry.id);
+                    reaped.push({ id: entry.id, label: entry.label, action: 'removed', idleMinutes: Math.round(idleMs / 60e3) });
+                }
+            } catch (_) { /* busy race or already gone: try again next tick */ }
+        }
+        if (poolChanged) await this._persistPool().catch(() => {});
+        if (reaped.length) this._emit();
+        return reaped;
+    }
     get(id) { return this._entries.get(String(id || '')) || null; }
 
     bindingFor(notebook) {
@@ -156,14 +217,18 @@ class KernelManager {
 
     /** Actionable error: names every live kernel so the caller can self-heal in one retry. */
     _kernelChoiceError(message, code) {
-        const rows = [...this._entries.values()].map(entry => {
+        const all = [...this._entries.values()];
+        const shown = all.filter(entry => this.isLive(entry));
+        const hidden = all.length - shown.length;
+        const rows = shown.map(entry => {
             const status = entry.controller?.arbiter?.status?.(entry.controller);
             const kind = entry.remote
                 ? `remote via ${entry.ownerClientId || 'unknown window'}${entry.ownerUnavailable ? ', owner unavailable' : ''}`
                 : 'local';
             return `${entry.label} ${entry.id} (${kind}${status?.lifecycle ? `, ${status.lifecycle}` : ''})`;
         });
-        const err = new Error(`${message} Kernels in this window: ${rows.join('; ') || '(none)'}. ` +
+        const err = new Error(`${message} Kernels in this window: ${rows.join('; ') || '(none)'}` +
+            `${hidden ? ` (+${hidden} offline not listed)` : ''}. ` +
             'Pass kernel_id="k-…", or notebook="<name>.wb" to resolve by binding.');
         err.code = code;
         err.kernels = this.list();
@@ -197,7 +262,7 @@ class KernelManager {
             controller=null;
             if(options.launch!==false)await entry.controller.launchKernel();
             if(!options.restore){
-                this._savedPool.push({slotKey:entry.slotKey,label:entry.label,
+                this._savedPool.push({slotKey:entry.slotKey,label:entry.label,lastUsedAt:Date.now(),
                     owner_folder:entry.ownerFolder,owner_scope_id:entry.ownerScopeId,sharing:entry.sharing});
                 await this._persistPool();
             }
@@ -221,12 +286,40 @@ class KernelManager {
     async restore() {
         const restored = [];
         this.restoreErrors=[];
+        this._pruneSavedSlots();
         for (const saved of this._savedPool) {
             if ([...this._entries.values()].some(entry => entry.slotKey === saved.slotKey)) continue;
             try {restored.push(await this.create({...saved,restore:true,launch:false}));}
             catch(error){this.restoreErrors.push({slot:saved.slotKey,message:error.message});}
         }
         return restored;
+    }
+
+    /**
+     * Drop saved slots that have not run for retainUnusedDays, and slots no
+     * notebook is bound to (nothing can reach them after a reload). Their
+     * notebooks fall back to the default kernel. Slots saved before this field
+     * existed start their clock now rather than vanishing at once.
+     */
+    _pruneSavedSlots(now = Date.now()) {
+        const boundSlots = new Set(this._bindings.values());
+        const keep = [], drop = [];
+        for (const saved of this._savedPool) {
+            if (!saved.lastUsedAt) saved.lastUsedAt = now;
+            const stale = this.retainUnusedDays > 0 && now - saved.lastUsedAt > this.retainUnusedDays * 86400e3;
+            const unreachable = !boundSlots.has(saved.slotKey) && !saved.owner_folder
+                && saved.slotKey !== this.newNotebookDefaultSlot;
+            (stale || unreachable ? drop : keep).push(saved);
+        }
+        this._savedPool = keep;
+        this.prunedSlots = drop.map(saved => ({ slot: saved.slotKey, label: saved.label,
+            lastUsedAt: new Date(saved.lastUsedAt).toISOString() }));
+        if (drop.length) {
+            const dropped = new Set(drop.map(saved => saved.slotKey));
+            for (const [notebook, slot] of [...this._bindings]) if (dropped.has(slot)) this._bindings.delete(notebook);
+            this._persist().catch(() => {});
+        }
+        this._persistPool().catch(() => {});
     }
 
     addRemote(controller, descriptor) {

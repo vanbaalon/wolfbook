@@ -4,6 +4,56 @@ All notable changes to **Wolfbook** are documented here.
 
 ---
 
+## [2.10.3] - 2026-12-08
+
+### Added
+
+- `wolfbook_scratch`: a disposable headless kernel owned by the agent session, with
+  no notebook or file. Kernel tools work on it as usual, and it survives MCP
+  reconnects. `notebook:true` adds a receipt notebook that is not shown, so cell
+  tools work too.
+- `abort_on_messages` on evaluateExpression, insertCells, editCell and runCell(s)
+  stops the evaluation at the first matching kernel message.
+- `precision` on evaluateExpression evaluates with fixed working precision
+  ($MinPrecision = $MaxPrecision) for that call only.
+- Idle extra kernels shut down after `wolfbook.kernels.idleShutdownMinutes`
+  (default 60). Saved per-notebook kernel slots are forgotten after
+  `wolfbook.kernels.retainUnusedDays` (default 7).
+
+### Fixed
+
+- A starting kernel that never connects (no free licence seat, licence server,
+  activation) no longer freezes the whole window. The link now connects on a worker
+  thread with a deadline (`wolfbook.kernel.launchTimeoutSeconds`), and the stuck
+  process is stopped. Needs WSTP addon 1.1.31.
+- Calls into a window whose extension host stopped responding fail at once with an
+  explanation instead of hanging.
+- Aborted evaluations are reported as aborted, never as "completed" or
+  "(no output)". The abort reply states one outcome: aborted, pending or
+  already finished. An aborted statement no longer lets the rest of a
+  multi-statement evaluation run.
+- Kernel messages are reported while an evaluation is still running, at the top of
+  status replies.
+- Output renders after `$HistoryLength = 0`.
+- After an MCP reconnect, calls that name their own target or need none
+  (readNotebookFile, newNotebook, kernelManager, status) are no longer blocked.
+- Paper tools accept relative paths with folders, and prefer the session's window.
+- Offline kernels of other windows no longer appear as idle. Error lists show only
+  running kernels.
+- operationStatus omits echoed source by default and slows rapid re-polling.
+
+### Changed
+
+- Keep optional `.nb` graphics and text-refinement helper kernels off on
+  one-process licences, and skip them when free capacity cannot be confirmed.
+  Reuse cached pictures; preserve placeholders and readable approximate text.
+  Closing a notebook/window during the capacity check cancels pending helpers.
+- Check licence capacity before starting the separate Wolfram language server.
+  Preserve one free evaluation slot by default, keeping LSP off for one-process
+  licences and preserving the spare slot on two-process licences.
+- Report exhausted kernel seats as a capacity limit with Retry, rather than
+  suggesting activation repair. Disabling LSP now completes extension activation.
+
 ## [2.10.2] - 2026-10-28
 
 ### Fixed

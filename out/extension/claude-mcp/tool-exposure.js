@@ -52,6 +52,7 @@ const SYNTHETIC_FAMILY = Object.freeze({
     wolfbook_tools: null,
     wolfbook_list_clients: null,
     wolfbook_setTarget: null,
+    wolfbook_scratch: null,
     wolfbook_waitEvaluation: 'notebook_more',
 });
 

@@ -1,6 +1,53 @@
 (* Wolfbook: VS Code API functions — VsCodeRender, VsCodeSyntaxCheck, etc. *)
 (* Extracted from init.wl (Round 9 refactor). *)
 
+(* ===== History-independent output capture =====
+   Rendering used to read the result back through Out[n] only. A cell that sets
+   $HistoryLength = 0 (common in memory-heavy work) makes Out[n] unevaluated, so
+   every later output in the session rendered as "No output at Out[n]".
+   $Post sees every main-loop result whatever $HistoryLength is, and is NOT applied
+   to the extension's own EvaluatePacket calls (render, status), so the capture is
+   keyed by the cell's own $Line. Only the LAST result is held: the renderer asks
+   for it right after the line that produced it, and holding more would defeat a
+   user's $HistoryLength = 0. A user $Post is kept and chained, never replaced. *)
+If[!ValueQ[$wbLastOut], $wbLastOut = {0, HoldComplete[]}];
+
+SetAttributes[wbCaptureOut, HoldAllComplete];
+wbCaptureOut[x_] := ($wbLastOut = {$Line, HoldComplete[x]}; x);
+
+wbChainedPost[f_][x_] := With[{y = f[x]}, wbCaptureOut[y]];
+
+wbEnsureOutCapture[] := Which[
+    !ValueQ[$Post], $Post = wbCaptureOut,
+    $Post === wbCaptureOut || MatchQ[$Post, _wbChainedPost], Null,
+    True, $Post = wbChainedPost[$Post]
+];
+
+(* Out[n] if the kernel still has it, else the captured result for line n,
+   else $wbNoOut. Out[n] stays first: with history on it is the authoritative
+   value (it is what % and Out[] in user code see). *)
+wbOutValue[n_Integer] := Module[{v = Quiet[Out[n]]},
+    Which[
+        Head[v] =!= Out, v,
+        $wbLastOut[[1]] === n, ReleaseHold[$wbLastOut[[2]]],
+        True, $wbNoOut
+    ]
+];
+
+(* InputForm text of an output, for the JS fallbacks that used to call
+   ToString[Out[n], InputForm] directly (and showed the literal "Out[n]"). *)
+wbOutText[n_Integer] := With[{v = wbOutValue[n]},
+    If[v === $wbNoOut, "(output unavailable)", ToString[v, InputForm]]];
+
+wbNoOutHtml[n_Integer] := "<pre class=\"vscode-wolfram-text-output\">No output at Out[" <>
+    ToString[n] <> "]" <>
+    If[IntegerQ[$HistoryLength] && $HistoryLength < $Line - n,
+        " \[LongDash] the kernel no longer keeps it ($HistoryLength = " <>
+            ToString[$HistoryLength] <> "). Re-evaluate the cell to see it.",
+        ""] <> "</pre>";
+
+wbEnsureOutCapture[];
+
 (* ===== VsCodeDynExportValue: evaluate Dynamic slot inside Dialog[] ===== *)
 (* Takes the WL expression as a STRING, evaluates it inside Module (so abort/    *)
 (* timeout are self-contained), exports the result to a temp .mx file, and       *)
@@ -33,10 +80,9 @@ VsCodeDynExportValue[exprStr_String] := Module[
    calls VsCodeRenderFull[] which bypasses the size check. *)
 VsCodeRender[outN_Integer, format_String, scale_?NumericQ] := Module[
     {expr, displayExpr, lc, bc, limitBytes, shortLines, html, isSkeleton},
-    expr = Quiet[Out[outN]];
-    If[Head[expr] === Out || expr === $Failed,
-        Return["<pre class=\"vscode-wolfram-text-output\">No output at Out[" <>
-               ToString[outN] <> "]</pre>"]];
+    wbEnsureOutCapture[];
+    expr = wbOutValue[outN];
+    If[expr === $wbNoOut || expr === $Failed, Return[wbNoOutHtml[outN]]];
     If[expr === Null, Return[""]];
 
     isSkeleton = False;
@@ -139,10 +185,9 @@ VsCodeRender[outN_Integer, format_String, scale_?NumericQ] := Module[
    the Expand Inline button so the user always gets the complete output. *)
 VsCodeRenderFull[outN_Integer, format_String, scale_?NumericQ] := Module[
     {expr, html},
-    expr = Quiet[Out[outN]];
-    If[Head[expr] === Out || expr === $Failed,
-        Return["<pre class=\"vscode-wolfram-text-output\">No output at Out[" <>
-               ToString[outN] <> "]</pre>"]];
+    wbEnsureOutCapture[];
+    expr = wbOutValue[outN];
+    If[expr === $wbNoOut || expr === $Failed, Return[wbNoOutHtml[outN]]];
     If[expr === Null, Return[""]];
     html = CheckAbort[
         Quiet[VsCodeRenderExpr[expr, format, scale]],
@@ -201,9 +246,8 @@ VsCodeRender[expr_, format_String, scale_?NumericQ] :=
    data-wolfram-is-skeleton="1" so JS can show the +… banner again. *)
 VsCodeRenderShallow[outN_Integer, breadth_Integer, format_String, scale_?NumericQ] := Module[
     {expr, displayExpr, html, hasSkeleton},
-    expr = Quiet[Out[outN]];
-    If[Head[expr] === Out || expr === $Failed,
-        Return["<pre class=\"vscode-wolfram-text-output\">No output at Out[" <> ToString[outN] <> "]</pre>"]];
+    expr = wbOutValue[outN];
+    If[expr === $wbNoOut || expr === $Failed, Return[wbNoOutHtml[outN]]];
     If[expr === Null, Return[""]];
     displayExpr = Shallow[expr, {Infinity, breadth}];
     (* hasSkeleton: determine whether Shallow[] actually truncated the expression.
@@ -235,8 +279,8 @@ VsCodeRender[outN_Integer, format_String]    := VsCodeRender[outN, format, 0.8];
 
 (* ===== VsCodeOpenAsText: write Out[n] to a temp file, return path ===== *)
 VsCodeOpenAsText[outN_Integer, pageWidth_Integer: 100] := Module[{expr, str, file, s},
-    expr = Quiet[Out[outN]];
-    If[Head[expr] === Out || expr === $Failed, Return[$Failed]];
+    expr = wbOutValue[outN];
+    If[expr === $wbNoOut || expr === $Failed, Return[$Failed]];
     str  = ToString[expr, InputForm, PageWidth -> pageWidth];
     file = FileNameJoin[{$wolframOutputTempDir,
         "wolfram_Out" <> ToString[outN] <> "_" <>

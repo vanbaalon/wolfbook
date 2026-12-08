@@ -19,6 +19,7 @@ const os     = require('os');
 const path   = require('path');
 const crypto = require('crypto');
 const supervisor = require('./subprocessSupervisor');
+const {optionalProcessCapacity} = require('../kernel/optional-process');
 
 const { findRunner } = require('./kernelAssist');
 const flights = new Map();
@@ -176,6 +177,14 @@ async function renderGraphicsOnce(tasks, opts) {
     if (!todo.length) return { ok: true, rendered, fromCache, kernelRan: false };
 
     const runner  = opts.runner || findRunner(opts.kernelPath);
+    const stillCurrent = supervisor.captureRequest(opts.key);
+    const capacity = await optionalProcessCapacity(runner.cmd, {probe: opts.licenseProbe});
+    if (opts.signal?.aborted || !stillCurrent()) {
+        return {ok: false, error: 'Graphics rendering cancelled', rendered, fromCache, kernelRan: false};
+    }
+    if (!capacity.allowed) {
+        return {ok: false, skipped: capacity.reason, error: capacity.message, rendered, fromCache, kernelRan: false};
+    }
     const tmpDir  = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-nbgfx-'));
     const inFile  = path.join(tmpDir, 'payload.json');
     const outFile = path.join(tmpDir, 'result.json');

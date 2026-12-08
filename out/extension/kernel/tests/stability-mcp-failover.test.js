@@ -30,7 +30,7 @@ http.get = function(options, ...args) {
 };
 `);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-async function until(predicate, message, ms = 10000) {
+async function until(predicate, message, ms = 20000) {
     const start = Date.now();
     while (!predicate()) { if (Date.now() - start > ms) throw new Error(message); await sleep(20); }
 }
@@ -195,7 +195,54 @@ async function heartbeatDeadline() {
     }
 }
 
+async function transientHealthFailures() {
+    let unhealthy = false, delayPost = false, release;
+    const server = new WolframMCPServer(new Map(), [], { waitMs: 60000 });
+    const dispatch = server._dispatch.bind(server);
+    server._dispatch = (method, params, sid) => params?.name === 'hold-for-health-test'
+        ? new Promise(resolve => { release = () => resolve({ content: [{ type: 'text', text: 'original result' }] }); })
+        : dispatch(method, params, sid);
+    const srv = http.createServer((req, res) => {
+        if (unhealthy && req.url === '/health') return req.socket.destroy();
+        if (delayPost && req.method === 'POST') {
+            // Host work can delay accepting a request without losing its stream.
+            setTimeout(() => server._handle(req, res), 6000);
+            return;
+        }
+        server._handle(req, res);
+    });
+    await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
+    fs.writeFileSync(registryFile, '[]'); // no standby; never use live windows
+    const b = bridge(srv.address().port);
+    try {
+        b.send({ id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'health-stall-test' } } });
+        assert((await b.reply(1)).result);
+        for (const [id, duration] of [[2, 6000], [3, 14000]]) {
+            release = null;
+            b.send({ id, method: 'tools/call', params: { name: 'hold-for-health-test', arguments: {} } });
+            await until(() => release, 'hold must be dispatched');
+            unhealthy = true;
+            await sleep(duration);
+            assert(!b.replies.some(r => r.id === id), 'health failures must not fail an acknowledged live request');
+            release();
+            assert.equal((await b.reply(id)).result.content[0].text, 'original result');
+            unhealthy = false;
+            // Recovery must rediscover this same open session, even after the
+            // grace period and with no other window to connect to.
+            b.send({ id: id + 10, method: 'ping', params: {} });
+            assert.deepEqual((await b.reply(id + 10)).result, {});
+            await sleep(2500);
+            assert(!b.log().includes('Reconnected through'), 'temporary stalls must preserve session identity');
+        }
+        delayPost = true;
+        b.send({ id: 20, method: 'ping', params: {} });
+        assert.deepEqual((await b.reply(20)).result, {}, 'slow HTTP acknowledgement must survive a short host stall');
+    } finally {
+        release?.(); b.child.kill(); srv.closeAllConnections(); srv.close(); await server.stop();
+    }
+}
+
 (async () => {
-    try { await scenario(false); await scenario(true); await scenario('implicit'); await heartbeatDeadline(); console.log('stability-mcp-failover: all assertions passed'); }
+    try { await scenario(false); await scenario(true); await scenario('implicit'); await heartbeatDeadline(); await transientHealthFailures(); console.log('stability-mcp-failover: all assertions passed'); }
     finally { fs.rmSync(dir, { recursive: true, force: true }); }
 })().then(() => process.exit(0), e => { console.error(e); process.exit(1); });

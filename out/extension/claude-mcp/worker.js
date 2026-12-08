@@ -208,6 +208,9 @@ class WorkerServer {
             const entry = this._resolveKernel?.(msg.kernelId);
             if (!entry || entry.remote) return reply(404, { error: `Kernel is not owned by this window: ${msg.kernelId}`, code: 'UNKNOWN_KERNEL' });
             const ctrl = entry.controller;
+            // Another window's notebook using this kernel is activity here too:
+            // without it the idle reaper saw a kernel in active remote use as idle.
+            if (msg.action !== 'status' && msg.action !== 'stop') entry.lastActivityAt = Date.now();
             const transaction = msg.transactionId ? this._kernelTransactions.get(msg.transactionId) : null;
             try {
                 if (msg.action === 'begin') {

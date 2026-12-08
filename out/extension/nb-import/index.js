@@ -298,7 +298,7 @@ async function runGraphicsPass(vscode, doc, opts) {
 
     const applied = nbModel.applyGraphics(plain, res.rendered, imgRel);
     if (!applied.changed.length) {
-        if (!opts.silent && res.error) {
+        if (!opts.silent && res.error && !res.skipped) {
             vscode.window.showWarningMessage('Wolfbook: could not render graphics — ' + res.error);
         }
         return { applied: 0, error: res.error };
@@ -330,7 +330,7 @@ async function runGraphicsPass(vscode, doc, opts) {
     // touching the user's file content.
     try { await doc.save(); } catch (_) { /* a dirty tab is not worth an error */ }
 
-    if (!opts.silent && res.error) {
+    if (!opts.silent && res.error && !res.skipped) {
         vscode.window.showWarningMessage('Wolfbook: some graphics could not be rendered — ' + res.error);
     }
     return { applied: applied.applied, error: res.error };

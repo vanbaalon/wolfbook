@@ -3,7 +3,7 @@
   "displayName": "Wolfbook — Mathematica & Wolfram Language Notebooks",
   "description": "Mathematica-style Wolfram Language notebooks and WPaper LaTeX editing in VS Code, with live kernels, compiled-paper navigation, rich output, debugging and agent tools.",
   "publisher": "wolfbook",
-  "version": "2.10.2",
+  "version": "2.10.3",
   "engines": {
     "vscode": "^1.95.0"
   },
@@ -211,8 +211,15 @@
           "scope": "resource",
           "type": "boolean",
           "default": true,
-          "description": "Enables the Wolfram LSP server",
+          "description": "Enables the separate Wolfram language-server process when licence capacity permits. It consumes a kernel licence slot; built-in completion and highlighting also work without it. Reload the window after changing this setting.",
           "order": 1
+        },
+        "wolfbook.lsp.reserveKernelSeats": {
+          "scope": "window",
+          "type": "integer",
+          "default": 1,
+          "minimum": 0,
+          "description": "Free Wolfram kernel process slots to preserve for evaluation before starting the built-in language server. One-process licences always keep LSP off. The default preserves the remaining slot on a two-process licence. Set 0 only to allow LSP to take the last free slot on a multi-process licence. Reload the window after changing this setting."
         },
         "wolfbook.notebook.kernelEnabled": {
           "scope": "resource",
@@ -598,6 +605,30 @@
           "scope": "window",
           "markdownDescription": "Legacy compatibility setting. Explicit private kernels are now available by default; kernel slots and notebook bindings are restored after reload, and definitions are never copied between kernels.",
           "order": 7
+        },
+        "wolfbook.kernel.launchTimeoutSeconds": {
+          "type": "integer",
+          "default": 120,
+          "minimum": 10,
+          "scope": "window",
+          "markdownDescription": "How long a starting Wolfram kernel may take to connect before the launch is abandoned and the stuck process stopped (typical causes: no free licence seat, an unreachable licence server, product activation). The window stays responsive while it waits. Needs the WSTP addon 1.1.31 or later.",
+          "order": 8
+        },
+        "wolfbook.kernels.idleShutdownMinutes": {
+          "type": "integer",
+          "default": 60,
+          "minimum": 0,
+          "scope": "window",
+          "markdownDescription": "Shut down an extra (non-default) Wolfram kernel after this many minutes with no evaluation and no open notebook using it. Its state is lost; a notebook bound to it gets a fresh kernel on its next run. A kernel with no notebook bound is removed from the list. `0` disables.",
+          "order": 8
+        },
+        "wolfbook.kernels.retainUnusedDays": {
+          "type": "integer",
+          "default": 7,
+          "minimum": 0,
+          "scope": "window",
+          "markdownDescription": "Forget a saved per-notebook kernel slot that has not run for this many days (checked when the window opens); its notebooks fall back to the default kernel. `0` keeps slots forever.",
+          "order": 8
         },
         "wolfbook.kernels.maximum": {
           "type": "integer",
@@ -3155,6 +3186,15 @@
         "inputSchema": {
           "type": "object",
           "properties": {
+            "precision": {
+              "type": "number",
+              "description": "Fixed working precision for this evaluation only: $MinPrecision = $MaxPrecision = precision (avoids significance-arithmetic loss in finite differences and cancellations)."
+            },
+            "abort_on_messages": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "Stop the evaluation at the first kernel message matching one of these names: [\"*\"] = any message, or e.g. [\"N::meprec\", \"NIntegrate::*\", \"*::indet\"]. The reply then starts with the message that triggered the abort."
+            },
             "expression": {
               "type": "string",
               "description": "A valid Wolfram Language expression to evaluate."
@@ -3288,6 +3328,11 @@
         "inputSchema": {
           "type": "object",
           "properties": {
+            "abort_on_messages": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "Stop the evaluation at the first kernel message matching one of these names: [\"*\"] = any message, or e.g. [\"N::meprec\", \"NIntegrate::*\", \"*::indet\"]. The reply then starts with the message that triggered the abort."
+            },
             "kind": {
               "type": "string",
               "enum": [
@@ -3410,6 +3455,11 @@
         "inputSchema": {
           "type": "object",
           "properties": {
+            "abort_on_messages": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "Stop the evaluation at the first kernel message matching one of these names: [\"*\"] = any message, or e.g. [\"N::meprec\", \"NIntegrate::*\", \"*::indet\"]. The reply then starts with the message that triggered the abort."
+            },
             "cellNumber": {
               "type": "number",
               "description": "Single-cell mode: 1-based cell number to edit."
@@ -3568,6 +3618,11 @@
         "inputSchema": {
           "type": "object",
           "properties": {
+            "abort_on_messages": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "Stop the evaluation at the first kernel message matching one of these names: [\"*\"] = any message, or e.g. [\"N::meprec\", \"NIntegrate::*\", \"*::indet\"]. The reply then starts with the message that triggered the abort."
+            },
             "cellId": {
               "type": "string",
               "description": "Stable CellId of the cell to run (preferred over cellNumber)."
@@ -3931,6 +3986,10 @@
               "minimum": 0,
               "maximum": 300,
               "description": "Optionally wait this many seconds for completion before returning status."
+            },
+            "include_source": {
+              "type": "boolean",
+              "description": "Include the operation's source code (default false — you sent it)."
             }
           },
           "required": [
@@ -6157,6 +6216,11 @@
         "inputSchema": {
           "type": "object",
           "properties": {
+            "abort_on_messages": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "Stop the evaluation at the first kernel message matching one of these names: [\"*\"] = any message, or e.g. [\"N::meprec\", \"NIntegrate::*\", \"*::indet\"]. The reply then starts with the message that triggered the abort."
+            },
             "startCell": {
               "type": "number",
               "description": "1-based cell number to start from (inclusive). Defaults to 1."

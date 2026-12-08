@@ -1250,7 +1250,7 @@ async function checkoutExecutionQueue(self) {
                         // Fall back to CheckAbort[ToString[Out[N], InputForm], ...].
                         try {
                             const fallback = await self.session.evaluate(
-                                `CheckAbort[ToString[Out[${lineN}], InputForm], "(output unavailable)"]`,
+                                `CheckAbort[Wolfbook\`Private\`wbOutText[${lineN}], "(output unavailable)"]`,
                                 { interactive: false, rejectDialog: true }
                             );
                             const outLabel =
@@ -1281,7 +1281,7 @@ async function checkoutExecutionQueue(self) {
                     // InputForm fallback
                     try {
                         const fallback = await self.session.evaluate(
-                            `ToString[Out[${lineN}], InputForm]`,
+                            `Wolfbook\`Private\`wbOutText[${lineN}]`,
                             { interactive: false, rejectDialog: true }
                         );
                         if (fallback?.result?.type === "string" && fallback.result.value) {

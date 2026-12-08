@@ -76,6 +76,34 @@ const {
 // "started": a busy refusal arrives well inside it.
 const ASYNC_BUSY_GRACE_MS = 750;
 const trackedEvaluate = trackedKernelEvaluate;
+
+// Minimum spacing (s) between operationStatus polls of the same running operation.
+const POLL_FLOOR_S = 5;
+
+// Kernel chatter that is not user output. "$Inspector" lines appear when an
+// interrupt (e.g. the progress_symbol sampler) arrives while the kernel has no
+// safe point; they used to end up inside evaluateExpression results.
+function _isKernelNoisePrint(line) {
+    const s = String(line || '');
+    return s.includes('Still waiting for a safe time to evaluate $Inspector') ||
+        (s.includes('Your options are:') && /interrupt|abort|continue/.test(s));
+}
+
+// Record a kernel message on the operation AS IT HAPPENS, so wolfbook_operationStatus
+// and the "still running" reply can warn before the evaluation returns. Direct
+// evaluations used to report messages only in the final result.
+// The addon reports an aborted EvaluatePacket as the SYMBOL $Aborted (plus
+// aborted:true), not type 'abort' — such results were shown as "(no output)".
+function _isAbortedResult(result) {
+    return result?.result?.type === 'abort' || result?.aborted === true ||
+        (result?.result?.type === 'symbol' && result.result.value === '$Aborted');
+}
+
+function _streamMessage(controller, operationId, message) {
+    if (!operationId) return;
+    try { controller.operations?.appendProgress?.(operationId, 'message', cleanWrapperFromMsg(String(message))); }
+    catch (_) {}
+}
 const kernelScopedInput = options => ({ ...(options?.input || {}), _kernelOnly: true });
 
 function notebookRevisionConflict(notebook, input = {}) {
@@ -864,13 +892,21 @@ function _captureFullTextResult(controller, operationId, value, label) {
 // on ~10^6 leaves) is then stopped by the kernel itself, which a WSTP abort
 // cannot always achieve. Returns the WL wrapper text, or null when no limit.
 function _memoryLimitWrap(input, innerWL) {
+    // precision: fixed-precision arithmetic for this evaluation only
+    // ($MinPrecision = $MaxPrecision = wp). Significance arithmetic otherwise
+    // erodes finite differences and cancellations — agents had to remember this.
+    const wp = Number(input?.precision);
+    if (Number.isFinite(wp) && wp >= 1 && wp <= 100000) {
+        const w = Math.round(wp);
+        innerWL = `Block[{$MinPrecision = ${w}, $MaxPrecision = ${w}}, ${innerWL}]`;
+    }
     const mb = Number(input?.memoryLimitMB);
     if (!(mb > 0)) return innerWL;
     return `MemoryConstrained[${innerWL}, ${Math.round(mb * 1048576)}, "$WBMEMORY$"]`;
 }
 const _MEMORY_LIMIT_MSG = mb => `Stopped: the evaluation exceeded memoryLimitMB=${mb} (MemoryConstrained) — kernel is still alive and its state is intact.`;
-const _SCRATCH_KERNEL_HINT = 'For a computation that may hang, run it on a scratch kernel so the main one keeps its state: ' +
-    'wolfbook_kernelManager action="create" (acknowledge_resource_cost:true), pass that kernel_id here, then action="stop".';
+const _SCRATCH_KERNEL_HINT = 'For a computation that may hang, run it on a disposable headless kernel so this one keeps its state: ' +
+    'wolfbook_scratch (then action="dispose").';
 
 // Wait (bounded) for a direct evaluation to leave the link after an abort, so
 // the reply says what actually happened rather than what was hoped for.
@@ -985,7 +1021,8 @@ class EvaluateExpressionTool {
                 const isLast = outIdx === lines.length;
                 const evalP    = trackedEvaluate(controller, mkWrapped(ln, wlSec, isLast ? _mlCheck : null), {
                     interactive: false,
-                    onPrint: p => linePrints.push(cleanPrintLine(p))
+                    onPrint: p => { if (!_isKernelNoisePrint(p)) linePrints.push(cleanPrintLine(p)); },
+                    onMessage: m => _streamMessage(controller, options.input?._operationId, m),
                 });
                 const timeoutP = new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), remaining));
                 try {
@@ -996,11 +1033,13 @@ class EvaluateExpressionTool {
                     }
                     const msgs = summariseMsgs((result?.messages ?? []).map(cleanWrapperFromMsg));
                     if (msgs.length) parts.push(msgs.join('\n'));
-                    if (suppressed) {
-                        parts.push(`${label}= (suppressed)`);
-                    } else if (result?.result?.type === 'abort') {
+                    if (_isAbortedResult(result)) {
+                        // Before the suppressed check: an aborted "x = …;" used to read
+                        // "(suppressed)" and the remaining statements kept running.
                         parts.push(`${label}= (aborted)`);
                         break;
+                    } else if (suppressed) {
+                        parts.push(`${label}= (suppressed)`);
                     } else if (result?.result?.type === 'string' && result.result.value === '$WBMEMORY$') {
                         parts.push(`${label}: ${_MEMORY_LIMIT_MSG(options.input.memoryLimitMB)}`);
                         break;
@@ -1050,7 +1089,7 @@ class EvaluateExpressionTool {
                         }
                         parts.push(stopped
                             ? `${label}: timed out — kernel interrupted and idle again. Retry with a higher timeoutSeconds.`
-                            : `${label}: timed out; two aborts were sent but the kernel is STILL computing. Wait (wolfbook_kernelStatus) or restart. ${_SCRATCH_KERNEL_HINT}`);
+                            : `${label}: timed out; two aborts were sent but the kernel is STILL computing. Wait (wolfbook_status) or restart. ${_SCRATCH_KERNEL_HINT}`);
                     } else if (isKernelConnectionError(err.message)) {
                         parts.push(`${label}: ${KERNEL_CRASH_MSG}`);
                     } else {
@@ -1089,7 +1128,8 @@ class EvaluateExpressionTool {
         const singlePrints = [];
         const evalPromise    = trackedEvaluate(controller, wrappedExpr, {
             interactive: false,
-            onPrint: p => singlePrints.push(cleanPrintLine(p))
+            onPrint: p => { if (!_isKernelNoisePrint(p)) singlePrints.push(cleanPrintLine(p)); },
+            onMessage: m => _streamMessage(controller, options.input?._operationId, m),
         });
         let   timedOut       = false;
         const timeoutPromise = new Promise((_, rej) =>
@@ -1169,7 +1209,7 @@ class EvaluateExpressionTool {
                 if (jsonInfo.jsonFellBack) output += '[outputForm:json unavailable for this expression — returned InputForm]\n';
                 output += `Out= ${val}`;
                 if (truncated) output += `\n[output truncated — ${result.result.value.length} chars total]`;
-            } else if (result?.result?.type === 'abort') {
+            } else if (_isAbortedResult(result)) {
                 output += 'Evaluation aborted.';
             } else {
                 output += '(no output)';
@@ -1197,7 +1237,7 @@ class EvaluateExpressionTool {
                       `If the computation is expected to take longer, retry with a higher timeoutSeconds value. ${_SCRATCH_KERNEL_HINT}`
                     : `Evaluation timed out after ${timeoutSec}s; two aborts were sent but the kernel is STILL computing ` +
                       `(it is in code that does not check for aborts). It stays busy until that finishes. ` +
-                      `Wait and check wolfbook_kernelStatus, or wolfbook_kernelControl action="restart" (loses kernel state). ` +
+                      `Wait and check wolfbook_status, or wolfbook_kernelControl action="restart" (loses kernel state). ` +
                       `Next time pass memoryLimitMB, or: ${_SCRATCH_KERNEL_HINT}`;
                 appendEvalLog(expression, timeoutMsg);
                 return new vscode.LanguageModelToolResult([
@@ -1534,7 +1574,7 @@ class InsertCellsTool {
                         policy: options.input?.busyPolicy
                     });
                     if (!claim.lease) {
-                        lines.push('\n[evaluate] Cells were inserted, but evaluation was not started because the kernel is busy. Use wolfbook_kernelStatus, then retry explicitly.');
+                        lines.push('\n[evaluate] Cells were inserted, but evaluation was not started because the kernel is busy. Use wolfbook_status, then retry explicitly.');
                         return jsonToolResult({ ok: true, state: 'completed-with-warning',
                             message: `Inserted ${cells.length} cell(s); evaluation was not started because the kernel is busy.`,
                             notebook: notebook.uri.fsPath, notebook_revision: Number(notebook.version || 0),
@@ -2836,18 +2876,39 @@ class OperationStatusTool {
                       : `Unknown operation_id: ${id || '(missing)'}`
             )]);
         }
-        const waitSeconds = Math.max(0, Math.min(300, Number(options.input?.wait_seconds) || 0));
+        let waitSeconds = Math.max(0, Math.min(300, Number(options.input?.wait_seconds) || 0));
+        // Busy-poll damping: in one week agents re-polled RUNNING operations with
+        // wait_seconds ≤ 2 nearly 400 times (one operation 42×), ~2 KB each. A repeat
+        // poll within POLL_FLOOR_S of the last one waits up to POLL_FLOOR_S, but
+        // returns at once on completion or on any new progress/message.
+        const _live = controller?.operations?.get?.(id);
+        let _damped = false;
+        if (_live && ['pending', 'running'].includes(_live.state)) {
+            const now = Date.now();
+            if (waitSeconds < POLL_FLOOR_S && _live._lastPollAt && now - _live._lastPollAt < POLL_FLOOR_S * 1000) {
+                waitSeconds = POLL_FLOOR_S; _damped = true;
+            }
+        }
         if (waitSeconds && controller?.operations) {
-            if (options.input?.after_sequence != null && controller.operations.waitForChange) {
-                await controller.operations.waitForChange(id, options.input.after_sequence, waitSeconds * 1000);
+            const afterSeq = options.input?.after_sequence ?? (_damped ? _live.progressSequence : null);
+            if (afterSeq != null && controller.operations.waitForChange) {
+                await controller.operations.waitForChange(id, afterSeq, waitSeconds * 1000);
             } else {
                 await controller.operations.wait(id, waitSeconds * 1000);
             }
         }
+        if (_live) _live._lastPollAt = Date.now();   // when this poll RETURNED
         const snapshot = controller?.operations?.snapshot(id, {
             includeProgress: options.input?.include_progress !== false,
             afterSequence: options.input?.after_sequence,
         });
+        // The caller sent the source; echoing up to 4 KB of it on every poll was the
+        // bulk of operationStatus traffic. Keep the length, drop the text by default.
+        if (snapshot && options.input?.include_source !== true) {
+            if (snapshot.source_preview != null) { snapshot.source_preview = undefined; snapshot.source_omitted = true; }
+            snapshot.cells = (snapshot.cells || []).map(({ sourcePreview, ...cell }) => cell);
+        }
+        if (snapshot && _damped) snapshot.poll_note = `Polled again within ${POLL_FLOOR_S} s, so this call waited up to ${POLL_FLOOR_S} s for a change. Prefer wait_seconds ≥ 30 for long evaluations.`;
         return new vscode.LanguageModelToolResult([new vscode.LanguageModelTextPart(
             snapshot ? JSON.stringify(snapshot, null, 2) : `Unknown operation_id: ${id || '(missing)'}`
         )]);
@@ -3155,14 +3216,18 @@ function abortOutcomeResult(controller, abortResult, before, operationId) {
     if (!after.link_busy) {
         if (operationId) controller.operations?.abort?.(operationId, {
             requestedBy: 'mcp', reason: 'explicit abort', ts: Date.now() });
-        return jsonToolResult({ ok: true, state: 'completed', code: 'aborted',
-            message: `Aborted: the kernel link is idle again${waited != null ? ` (${waited} s after the abort)` : ''}.`,
+        const opState = operationId ? controller.operations?.get?.(operationId)?.state || null : null;
+        return jsonToolResult({ ok: true, state: 'aborted', code: 'aborted',
+            message: `Aborted: the kernel stopped and is idle again${waited != null ? ` (${waited} s after the abort)` : ''}. ` +
+                'The operation did not finish; do not use its result.',
+            operation_id: operationId || null, operation_state: opState,
             abort_sent_at: sentAt, kernel_before: before, kernel: after });
     }
     return jsonToolResult({ ok: false, state: 'running', code: 'abort-not-acknowledged',
         message: `Abort sent at ${sentAt}, but the kernel is still busy ${waited != null ? `${waited} s later` : 'afterwards'} ` +
-            '(the computation is in a region that does not check for aborts). The operation is NOT marked aborted. ' +
-            'Wait and check wolfbook_kernelStatus, abort again, or wolfbook_kernelControl action="restart" (loses kernel state).',
+            '(the computation is in code that does not check for aborts). The abort is PENDING: the operation will be ' +
+            'reported as aborted when the kernel stops. Wait (wolfbook_operationStatus), abort again, or ' +
+            'wolfbook_kernelControl action="restart" (loses kernel state).',
         abort_sent_at: sentAt, kernel_before: before, kernel: after,
         nextActions: ['wait', 'abort', 'restart'] });
 }
@@ -3189,7 +3254,10 @@ class CancelOperationTool {
         if (!op) return new vscode.LanguageModelToolResult([new vscode.LanguageModelTextPart(`Unknown operation_id: ${id}`)]);
         if (!['pending', 'running'].includes(op.state)) {
             return new vscode.LanguageModelToolResult([new vscode.LanguageModelTextPart(JSON.stringify({
-                operation_id: id, cancelled: false, already: op.state
+                outcome: op.state === 'aborted' ? 'already-aborted' : 'already-finished',
+                operation_id: id, cancelled: false, already: op.state,
+                note: op.state === 'aborted' ? 'The operation was already aborted.'
+                    : `Nothing was aborted: the operation had already ended (${op.state}) before the request.`,
             }, null, 2))]);
         }
         const mode = options.input?.mode === 'discard-result' ? 'discard-result' : 'abort';
@@ -3198,6 +3266,7 @@ class CancelOperationTool {
         if (mode === 'discard-result') {
             controller.operations.abort(id, { requestedBy: 'mcp', reason, mode, ts: Date.now() });
         } else {
+            controller.operations.requestAbort?.(id, { requestedBy: 'mcp', reason, mode });
             try {
                 arbiterResult = await controller.arbiter?.abort?.(controller, {
                     operationId: id, requestedBy: 'mcp', reason
@@ -3222,13 +3291,15 @@ class CancelOperationTool {
             const sentAt = arbiterResult.requestedAt ? new Date(arbiterResult.requestedAt).toISOString() : 'now';
             const waited = arbiterResult.acknowledgedAt && arbiterResult.requestedAt
                 ? Math.round((arbiterResult.acknowledgedAt - arbiterResult.requestedAt) / 1000) : '?';
-            note = `Abort sent at ${sentAt}; the kernel is still busy ${waited} s later, so the operation is NOT marked aborted. ` +
-                'Wait, abort again, or wolfbook_kernelControl action="restart" (loses kernel state).';
+            note = `Abort sent at ${sentAt}; the kernel is still busy ${waited} s later. The abort is PENDING: the operation ` +
+                'will be reported as aborted when the kernel stops. Wait, abort again, or wolfbook_kernelControl action="restart" (loses kernel state).';
         }
         if (arbiterResult?.reason === 'operation-mismatch') note = 'Kernel is running a different operation; this operation will never run.';
         const registryState = controller.operations?.get?.(id)?.state || null;
+        const outcome = registryState === 'aborted' ? (mode === 'discard-result' ? 'discarded' : 'aborted')
+            : ['pending', 'running'].includes(registryState) ? 'abort-pending' : registryState;
         return new vscode.LanguageModelToolResult([new vscode.LanguageModelTextPart(JSON.stringify({
-            operation_id: id, mode,
+            outcome, operation_id: id, mode,
             kernel_id: controller.kernelIdentity?.kernel_id || op.kernelId || null,
             arbiter: arbiterResult, registry_state: registryState,
             kernel: mode === 'abort' ? kernelBusyState(controller) : undefined, note
@@ -3393,6 +3464,13 @@ class KernelControlTool {
             return jsonToolResult({ ok: true, state: 'completed', code: 'nothing-running',
                 message: 'No evaluation is running: the link is idle and no operation holds the kernel.',
                 kernel: before });
+        }
+        // Record the request BEFORE sending it: the evaluator usually returns
+        // (and would record 'completed') before the arbiter reports back.
+        const _abortTarget = before.lease?.operation_id;
+        if (_abortTarget && (!options.input?.operation_id || options.input.operation_id === _abortTarget)) {
+            controller.operations?.requestAbort?.(_abortTarget, { requestedBy: 'mcp',
+                reason: options.input?.reason || 'explicit wolfbook_kernelControl abort' });
         }
         try {
             const abortResult = await controller.arbiter.abort(controller, {
@@ -5294,6 +5372,7 @@ function registerTools(context, getController, debugCtrl, getAskPanel) {
                     })();
                     operation = controller.operations.create({
                         id: options?.input?._operationId,
+                        abortOnMessages: options?.input?.abort_on_messages,
                         tool: name, owner: 'mcp', caption: options?.input?.caption,
                         argsSummary: (() => { try { return JSON.stringify(options?.input || {}); } catch (_) { return ''; } })(),
                         notebook: options?.input?.notebook,
@@ -5418,7 +5497,12 @@ function registerTools(context, getController, debugCtrl, getAskPanel) {
                     if (operation) {
                         settleOperationResult(result);
                         if (result?.__wolfbookBusy) return result;
+                        const _auto = operation.abortRequested?.requestedBy === 'abort_on_messages'
+                            ? operation.abortRequested : null;
                         result = new vscode.LanguageModelToolResult([
+                            ...(_auto ? [new vscode.LanguageModelTextPart(
+                                `⛔ ABORTED on the first kernel message (abort_on_messages): ${_auto.trigger || _auto.reason}\n` +
+                                'The evaluation was stopped there; anything below is partial. Fix the cause before re-running.\n\n')] : []),
                             ...(result?.content || []),
                             new vscode.LanguageModelTextPart(`\nOperation ID: ${operation.id}\nKernel ID: ${controller.kernelIdentity?.kernel_id || 'unknown'}`)
                         ]);
@@ -5977,4 +6061,5 @@ module.exports = { registerTools, registerChatParticipant, registerWolfteamParti
     NewNotebookTool, KernelManagerTool,
     // pure helpers exported for headless tests
     _buildExpectCheck, _buildOutputFormWrapper, _parseAssertPrefix, _stripJsonFallback, _describeExpect, _deTexUsage,
-    renderJournalDigest, filterJournal, _journalFilters, renderSessionReport, classifyCellOutputs, CancelOperationTool };
+    renderJournalDigest, filterJournal, _journalFilters, renderSessionReport, classifyCellOutputs, CancelOperationTool,
+    OperationStatusTool, _isKernelNoisePrint, _isAbortedResult, _memoryLimitWrap };

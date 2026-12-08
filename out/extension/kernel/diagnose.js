@@ -42,6 +42,9 @@ function getAddonLoadError() { return _addonLoadError; }
 // Ordered: first match wins.  Sources: classic Mathematica password messages,
 // Wolfram Engine entitlement/activation flow, MathLM network licensing.
 const LICENSE_PATTERNS = [
+    { re: /not enough .*licens|too many .*(process|kernel)|licenses? in use|license limit|(?:all|no (?:more|available|free)).*(?:license seats|kernel processes)|(?:maximum number|number of).*(?:process|kernel).*(?:already|reached|exceed)|exceed.*(?:number|limit).*(?:process|kernel)/i,
+      sub: 'license-seats',
+      human: 'All license seats are in use (kernel-count limit reached)' },
     { re: /no valid password found|cannot find a valid password/i,
       sub: 'mathpass-invalid',
       human: 'Wolfram could not find a valid MathPass license entry' },
@@ -54,9 +57,6 @@ const LICENSE_PATTERNS = [
     { re: /has expired|license .*expired|expired .*license/i,
       sub: 'license-expired',
       human: 'The Wolfram license has expired' },
-    { re: /not enough .*licens|too many .*(process|kernel)|licenses? in use|license limit/i,
-      sub: 'license-seats',
-      human: 'All license seats are in use (kernel-count limit reached)' },
     { re: /mathlm|license server|license manager/i,
       sub: 'license-server',
       human: 'Cannot obtain a license from the license server (MathLM)' },
@@ -223,6 +223,11 @@ function probeKernelLicense(kernelPath,
             const licenseError = !looksLikeInfo && classifyKernelOutput(out);
             const ok = code === 0 && !zeroInfo && !noSeats && !licenseError;
             finish({ ok, verified: ok && looksLikeInfo,
+                     // Preserve capacity, never the licence identifier. A valid
+                     // licence with zero free processes is not broken activation.
+                     licenseValid: looksLikeInfo ? !zeroInfo : null,
+                     maxProcesses: looksLikeInfo ? (fields[1] === 'Infinity' ? Infinity : Number(fields[1])) : null,
+                     availableProcesses: looksLikeInfo ? (fields[2] === 'Infinity' ? Infinity : Number(fields[2])) : null,
                      reason: noSeats ? 'no-seats' : zeroInfo ? 'no-valid-license'
                          : licenseError ? licenseError.sub : ok && !looksLikeInfo ? 'unconfirmed-output' : null,
                      timedOut, exitCode: code, signal: signal || null, spawnError: null });
@@ -431,9 +436,9 @@ async function diagnoseKernelLaunch(kernelPath, opts = {}) {
             return _classifyDirectProbe(opts.directProbeResult, kernelPath, detail, opts, platform);
         }
         const lic = classifyKernelOutput(r.output);
-        if (r.reason === 'no-seats') {
+        if (r.reason === 'no-seats' || lic?.sub === 'license-seats') {
             return { cause: 'license', sub: 'license-seats',
-                     summary: 'All Wolfram kernel processes allowed by the licence are currently in use. Close another Wolfram kernel or ask the MathLM administrator for an available seat, then try again.',
+                     summary: licenseSeatsSummary(r),
                      detailLines: detail, mathPassCandidates: mathpass };
         }
         if (lic) {
@@ -499,6 +504,8 @@ function _classifyDirectProbe(r, kernelPath, detail, opts, platform) {
 
     const lic = classifyKernelOutput(r.output);
     if (lic) {
+        if (lic.sub === 'license-seats') return { cause:'license', sub:lic.sub,
+            summary:licenseSeatsSummary(), detailLines:detail };
         const ev = lic.evidence ? ` Kernel says: "${lic.evidence}"` : '';
         return { cause: 'license', sub: lic.sub,
                  summary: `${lic.human}.${ev}`,
@@ -529,6 +536,13 @@ function _classifyDirectProbe(r, kernelPath, detail, opts, platform) {
                       (tail ? ` Last output: ${tail}` : ' It produced no output.') +
                       _signalHint(r.signal, kernelPath, platform),
              detailLines: detail };
+}
+
+function licenseSeatsSummary(info = {}) {
+    const capacity = Number.isFinite(info.maxProcesses) && info.maxProcesses > 0
+        ? ` (${info.maxProcesses} allowed, ${info.availableProcesses ?? 0} available)` : '';
+    return `The Wolfram kernel process limit is reached${capacity}; this does not mean the licence is invalid. ` +
+        'Reuse an existing notebook kernel, stop an unused kernel, or disable wolfbook.lsp.serverEnabled and reload the window to free its process. Then retry.';
 }
 
 module.exports = {

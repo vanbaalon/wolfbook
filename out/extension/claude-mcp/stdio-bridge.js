@@ -40,6 +40,8 @@ const PORT_RANGE    = PINNED_PORT ? 0 : 20;
 const POLL_INTERVAL = 1000;   // ms between health-check retries
 const MAX_WAIT_MS   = 60000;  // give VS Code up to 60s to start
 const PING_TIMEOUT  = 1000;   // ms per health-check attempt
+const HEALTH_GRACE_MS = 10000; // tolerate extension-host stalls before changing sessions
+const SESSION_TIMEOUT = 15000;
 const PROFILE_ARG   = process.argv.slice(2).find(arg => arg.startsWith('--profile='));
 // No flag = the server default (auto). Every profile is passed through; this used
 // to map only economy and silently drop notebook/slides/paper.
@@ -157,7 +159,7 @@ async function findServer(exclude = null, waitMs = MAX_WAIT_MS) {
 function openSSE(target) {
     return new Promise((resolve, reject) => {
         const connection = { target, sessionPath: null, res: null, closed: false };
-        const deadline = setTimeout(() => { req.destroy(); reject(new Error('MCP session handshake timed out')); }, 3000);
+        const deadline = setTimeout(() => { req.destroy(); reject(new Error('MCP session handshake timed out')); }, SESSION_TIMEOUT);
         const req = http.get(targetOptions(target, {
             path: SSE_PATH, headers: { Accept: 'text/event-stream' }
         }), res => {
@@ -250,7 +252,7 @@ function forwardRequest(connection, rpcMsg, waitMs = 330000) {
         });
         entry.req = req;
         // Absolute deadline also covers a SYN stuck in a full listen backlog.
-        entry.ackTimer = setTimeout(() => req.destroy(new Error('MCP hub did not acknowledge the request; it may still be running. Not replayed.')), 3000);
+        entry.ackTimer = setTimeout(() => req.destroy(new Error('MCP hub did not acknowledge the request; it may still be running. Not replayed.')), SESSION_TIMEOUT);
         req.on('error', err => {
             clearTimeout(entry.ackTimer);
             if (pending.get(rpcMsg.id) === entry) {
@@ -303,6 +305,18 @@ let initializeParams = null;
 let initialHostClientId = null;
 let savedTarget = null;
 let targetRestoreError = null;
+// Calls that need no session target, or carry their own: never blocked by a
+// failed restore (8 of 11 errors in one project were these, after reconnects).
+const TARGET_FREE_TOOLS = new Set(['wolfbook_setTarget', 'wolfbook_list_clients', 'wolfbook_status',
+    'wolfbook_operationStatus', 'wolfbook_waitEvaluation', 'wolfbook_tools', 'wolfbook_readNotebookFile',
+    'wolfbook_newNotebook', 'wolfbook_kernelManager', 'wolfbook_getResult', 'wolfbook_cancelOperation',
+    'wolfbook_evaluationJournal', 'wolfbook_selfTest', 'wolfbook_scratch']);
+function callNeedsSessionTarget(call) {
+    if (!call?.name) return false;
+    if (TARGET_FREE_TOOLS.has(call.name) || /^paper_|^wolfslide_/.test(call.name)) return false;
+    const a = call.arguments || {};
+    return !(a.client_id || a.kernel_id || a.notebook || a.operation_id);
+}
 const exposureChanges = [];
 let internalId = 0;
 const internalRpc = (method, params) => ({ jsonrpc: '2.0', id: `bridge-${process.pid}-${++internalId}`, method, params });
@@ -330,6 +344,15 @@ function rememberSession(rpc, reply) {
             savedTarget = null; targetRestoreError = null;
         }
     }
+    // A scratch kernel becomes the session target server-side; remember it so a
+    // reconnect restores it like an explicit setTarget.
+    if (call?.name === 'wolfbook_scratch') {
+        const data = reply?.result?.structuredContent;
+        if (data?.ok && data.kernel_id && data.client_id) {
+            savedTarget = { client_id: data.client_id, notebook: null, kernel_id: data.kernel_id };
+            targetRestoreError = null;
+        }
+    }
     if (call?.name === 'wolfbook_tools' && ['enable', 'disable', 'reset'].includes(call.arguments?.action)) {
         // Only session configuration is replayable. Never tools that edit or
         // evaluate. Keep all changes until reset so exposure restores exactly.
@@ -354,37 +377,74 @@ function failPending(connection) {
 
 function recover(connection) {
     if (recovering) return recovering;
-    failPending(connection);
+    if (connection.closed) failPending(connection);
     const work = (async () => {
-        const target = await findServer(connection?.closed ? null : connection?.target, 10000);
+        // Discovery must include the original hub: a stalled host can recover
+        // while we look. Reuse its still-open session without losing requests.
+        const target = await findServer(null, 10000);
         if (!target) throw new Error('No responsive Wolfbook MCP hub or standby window is available.');
+        if (!connection.closed && describeTarget(target) === describeTarget(connection.target)) return;
         const next = await openSSE(target);
-        if (initializeParams) {
-            const init = await forwardRequest(next, internalRpc('initialize', initializeParams), 5000);
-            if (init?.error) throw new Error('Could not initialize the standby MCP session.');
-            await forwardRequest(next, { jsonrpc: '2.0', method: 'notifications/initialized' });
+        let committed = false;
+        const previousRestoreError = targetRestoreError;
+        try {
+            if (initializeParams) {
+                const init = await forwardRequest(next, internalRpc('initialize', initializeParams), 5000);
+                if (init?.error) throw new Error('Could not initialize the standby MCP session.');
+                await forwardRequest(next, { jsonrpc: '2.0', method: 'notifications/initialized' });
+            }
+            // An untargeted session also has a default owner. Changing transports
+            // must not redirect its next evaluation into an unrelated window.
+            const restoreTarget = savedTarget || (initialHostClientId ? { client_id: initialHostClientId, notebook: null, kernel_id: null } : null);
+            if (restoreTarget) {
+                // Restore in steps: a restarted kernel (new kernel_id) or a closed
+                // notebook used to make the WHOLE restore fail and block the session.
+                const attempts = [restoreTarget];
+                if (restoreTarget.kernel_id) attempts.push({ ...restoreTarget, kernel_id: null });
+                if (restoreTarget.notebook) attempts.push({ client_id: restoreTarget.client_id, notebook: null, kernel_id: null });
+                let restored = null, used = null;
+                for (const attempt of attempts) {
+                    const reply = await forwardRequest(next, internalRpc('tools/call', { name: 'wolfbook_setTarget', arguments: attempt }), 5000);
+                    const got = reply?.result?.structuredContent?.target;
+                    if (got && got.clientId === attempt.client_id && (got.notebook || null) === (attempt.notebook || null) &&
+                        (!attempt.kernel_id || (got.kernelId || null) === attempt.kernel_id)) { restored = got; used = attempt; break; }
+                }
+                // Only an EXACT restore unblocks implicit calls: adopting a replacement
+                // kernel silently would run the next evaluation without the agent's
+                // state. A partial restore says precisely what changed; calls that
+                // name their own target (or need none) keep working either way.
+                if (restored && used === restoreTarget) {
+                    targetRestoreError = null;
+                } else {
+                    const what = !restored ? `window ${restoreTarget.client_id} is not available`
+                        : restoreTarget.kernel_id && (restored.kernelId || null) !== restoreTarget.kernel_id
+                            ? `kernel ${restoreTarget.kernel_id} is gone (restarted, stopped or rebound${restored.kernelId ? ` — the notebook now uses ${restored.kernelId}` : ''})`
+                            : `notebook ${restoreTarget.notebook} could not be re-selected`;
+                    targetRestoreError = `MCP reconnected, but the previous notebook/kernel target could not be restored: ${what}. ` +
+                        'Calls that name a client_id, kernel_id, notebook or operation_id still work, as do target-free tools ' +
+                        '(readNotebookFile, newNotebook, kernelManager, scratch, status). Call wolfbook_setTarget to continue implicitly.';
+                }
+            } else if (initializeParams) {
+                targetRestoreError = 'MCP reconnected, but the original window is unknown. Call wolfbook_setTarget explicitly before continuing.';
+            }
+            for (const params of exposureChanges) {
+                const reply = await forwardRequest(next, internalRpc('tools/call', params), 5000);
+                if (reply?.error) throw new Error('Could not restore MCP tool exposure on the standby session.');
+            }
+            // Keep the old requests alive throughout discovery and initialization.
+            // An unavailable standby must not manufacture failures on a live stream.
+            failPending(connection);
+            currentConnection = next;
+            committed = true;
+            process.stderr.write(`[wolfbook-mcp-bridge] Reconnected through ${describeTarget(target)}. Interrupted tool calls were not replayed.\n`);
+            writeStdout({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
+        } finally {
+            if (!committed) {
+                targetRestoreError = previousRestoreError;
+                failPending(next);
+                next.res?.destroy();
+            }
         }
-        // An untargeted session also has a default owner. Changing transports
-        // must not redirect its next evaluation into an unrelated window.
-        const restoreTarget = savedTarget || (initialHostClientId ? { client_id: initialHostClientId, notebook: null, kernel_id: null } : null);
-        if (restoreTarget) {
-            const reply = await forwardRequest(next, internalRpc('tools/call', { name: 'wolfbook_setTarget', arguments: restoreTarget }), 5000);
-            const restored = reply?.result?.structuredContent?.target;
-            if (!restored || restored.clientId !== restoreTarget.client_id ||
-                (restored.notebook || null) !== (restoreTarget.notebook || null) ||
-                (restored.kernelId || null) !== (restoreTarget.kernel_id || null)) {
-                targetRestoreError = 'MCP reconnected, but the previous notebook/kernel target could not be restored. Call wolfbook_setTarget explicitly before continuing.';
-            } else targetRestoreError = null;
-        } else if (initializeParams) {
-            targetRestoreError = 'MCP reconnected, but the original window is unknown. Call wolfbook_setTarget explicitly before continuing.';
-        }
-        for (const params of exposureChanges) {
-            const reply = await forwardRequest(next, internalRpc('tools/call', params), 5000);
-            if (reply?.error) throw new Error('Could not restore MCP tool exposure on the standby session.');
-        }
-        currentConnection = next;
-        process.stderr.write(`[wolfbook-mcp-bridge] Reconnected through ${describeTarget(target)}. Interrupted tool calls were not replayed.\n`);
-        writeStdout({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
     })();
     recovering = work;
     work.finally(() => { if (recovering === work) recovering = null; }).catch(() => {});
@@ -406,17 +466,18 @@ function recover(connection) {
     currentConnection = await openSSE(target);
     process.stderr.write(`[wolfbook-mcp-bridge] Ready. Session: ${currentConnection.sessionPath}\n`);
 
-    let checking = false, failures = 0;
+    let checking = false, unhealthySince = null;
     setInterval(async () => {
         if (checking || recovering) return;
         checking = true;
         const connection = currentConnection;
         try {
             const ok = !connection.closed && await checkTarget(connection.target);
-            if (ok) { failures = 0; return; }
-            if (++failures < 2) return;
+            if (ok) { unhealthySince = null; return; }
+            unhealthySince ??= Date.now();
+            if (!connection.closed && Date.now() - unhealthySince < HEALTH_GRACE_MS) return;
             await recover(connection);
-            failures = 0;
+            unhealthySince = null;
         } catch (e) {
             process.stderr.write(`[wolfbook-mcp-bridge] ${e.message}\n`);
         } finally { checking = false; }
@@ -426,12 +487,12 @@ function recover(connection) {
         try {
             if (recovering) await recovering;
             if (currentConnection.closed) await recover(currentConnection);
-            if (targetRestoreError && rpcMsg.method === 'tools/call' &&
-                !['wolfbook_setTarget', 'wolfbook_list_clients', 'wolfbook_status', 'wolfbook_operationStatus', 'wolfbook_waitEvaluation', 'wolfbook_tools'].includes(concreteCall(rpcMsg.params)?.name)) {
+            if (targetRestoreError && rpcMsg.method === 'tools/call' && callNeedsSessionTarget(concreteCall(rpcMsg.params))) {
                 throw new Error(targetRestoreError);
             }
             const reply = await forwardRequest(currentConnection, rpcMsg);
             rememberSession(rpcMsg, reply);
+
             if (reply) writeStdout(reply);
         } catch (e) {
             if (rpcMsg.id != null) {

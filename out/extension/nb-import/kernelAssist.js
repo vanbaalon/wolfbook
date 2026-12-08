@@ -16,6 +16,7 @@ const fs   = require('fs');
 const os   = require('os');
 const path = require('path');
 const supervisor = require('./subprocessSupervisor');
+const {optionalProcessCapacity} = require('../kernel/optional-process');
 
 const flights = new Map();
 
@@ -40,24 +41,26 @@ function macWolframApps() {
 
 /** Locate a runner. Returns {cmd, args} where args already select script mode. */
 function findRunner(explicitKernelPath) {
-    const candidates = [];
-
-    if (explicitKernelPath) {
-        const dir = path.dirname(explicitKernelPath);
-        candidates.push(path.join(dir, 'wolframscript'));
-        candidates.push(explicitKernelPath);
+    // Probe and run the SAME executable/installation. wolframscript may select
+    // another installation and does not implement WolframKernel's -licenseinfo.
+    if (!explicitKernelPath) {
+        try { explicitKernelPath = new (require('../find-kernel').FindKernel)().resolveKernel(); }
+        catch (_) { /* vscode-free callers use the filesystem discovery below */ }
     }
+    if (explicitKernelPath) return { cmd: explicitKernelPath, args: ['-script'] };
+    const candidates = [];
     for (const dir of macWolframApps()) {
-        candidates.push(path.join(dir, 'wolframscript'));
         candidates.push(path.join(dir, 'WolframKernel'));
     }
-    candidates.push('/usr/local/bin/wolframscript', '/opt/homebrew/bin/wolframscript');
+    const names = process.platform === 'win32' ? ['WolframKernel.exe', 'math.exe'] : ['WolframKernel', 'wolfram', 'math'];
+    for (const dir of (process.env.PATH || '').split(path.delimiter).filter(Boolean)) {
+        for (const name of names) candidates.push(path.join(dir, name));
+    }
 
     for (const c of candidates) {
         try { if (fs.existsSync(c)) return { cmd: c, args: ['-script'] }; } catch (_) { /* keep looking */ }
     }
-    // Last resort: rely on PATH.
-    return { cmd: 'wolframscript', args: ['-script'], fromPath: true };
+    return { cmd: 'kernel-not-found', args: ['-script'] };
 }
 
 // ---------------------------------------------------------------------------
@@ -123,6 +126,14 @@ async function refineCellsOnce(payloads, opts) {
     if (!list.length) return { ok: true, results: [] };
 
     const runner = opts.runner || findRunner(opts.kernelPath);
+    const stillCurrent = supervisor.captureRequest(opts.key);
+    const capacity = await optionalProcessCapacity(runner.cmd, {probe: opts.licenseProbe});
+    if (opts.signal?.aborted || !stillCurrent()) {
+        return {ok: false, error: 'Notebook import refinement cancelled', results: []};
+    }
+    if (!capacity.allowed) {
+        return {ok: false, skipped: capacity.reason, error: capacity.message, results: []};
+    }
     const tmpDir  = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-nbimport-'));
     const inFile  = path.join(tmpDir, 'payload.json');
     const outFile = path.join(tmpDir, 'result.json');
@@ -222,11 +233,7 @@ function cancel(key) {
 /** True when some Wolfram runner appears to exist on this machine. */
 function kernelAvailable(explicitKernelPath) {
     const r = findRunner(explicitKernelPath);
-    if (r.fromPath) {
-        const dirs = (process.env.PATH || '').split(path.delimiter);
-        return dirs.some(d => { try { return fs.existsSync(path.join(d, 'wolframscript')); } catch (_) { return false; } });
-    }
-    return true;
+    try { return fs.existsSync(r.cmd); } catch (_) { return false; }
 }
 
 module.exports = { refineCells, kernelAvailable, findRunner, cancel, dispose: supervisor.dispose };
