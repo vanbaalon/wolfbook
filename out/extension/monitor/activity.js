@@ -77,7 +77,7 @@ class ActivityMonitor {
         this.logoPath = options.logoPath || null;
         this.clientId = options.clientId || null;
         this.workspace = options.workspace || null;
-        this.port = 27182;
+        this.port = require('../claude-mcp/mesh').PRIMARY_PORT;
         this.primary = false;
         this.secret = _secret(this.storageDir);
         this.events = [];
@@ -166,7 +166,7 @@ class ActivityMonitor {
 
     _forward(event) {
         const body = JSON.stringify(event);
-        const req = http.request({ hostname: '127.0.0.1', port: this.port || 27182,
+        const req = http.request({ hostname: '127.0.0.1', port: this.port || require('../claude-mcp/mesh').PRIMARY_PORT,
             path: '/monitor/internal/events', method: 'POST', timeout: 2000,
             headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body), 'X-Wolfbook-Monitor': this.secret } },
         res => res.resume());
@@ -233,7 +233,7 @@ class ActivityMonitor {
     createLaunchUrl() {
         if (this.primary) return Promise.resolve(this._issueLaunchUrl());
         return new Promise((resolve, reject) => {
-            const req = http.request({ hostname: '127.0.0.1', port: this.port || 27182,
+            const req = http.request({ hostname: '127.0.0.1', port: this.port || require('../claude-mcp/mesh').PRIMARY_PORT,
                 path: '/monitor/internal/launch', method: 'POST', timeout: 2000,
                 headers: { 'Content-Length': 0, 'X-Wolfbook-Monitor': this.secret } }, res => {
                 let data = ''; res.on('data', d => { data += d; });

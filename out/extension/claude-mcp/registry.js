@@ -17,7 +17,8 @@ const fs  = require('fs');
 const os  = require('os');
 const path = require('path');
 
-const REGISTRY_FILE = path.join(os.homedir(), '.wolfbook-mcp-registry.json');
+// ~/.wolfbook-mcp-registry.json, or a per-port file for an isolated mesh (WOLFBOOK_MCP_PORT).
+const REGISTRY_FILE = require('./mesh').registryFile();
 
 // ── Internal helpers ────────────────────────────────────────────────────────
 

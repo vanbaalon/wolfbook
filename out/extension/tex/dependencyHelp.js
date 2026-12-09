@@ -4,6 +4,7 @@
 // pin the wording users see on machines where TeX is only partly installed.
 
 const path = require('path');
+const _host = () => { try { return require('../host').hostName(); } catch (_) { return 'VS Code'; } };
 
 const URLS = Object.freeze({
     miktex: 'https://miktex.org/howto/install-miktex',
@@ -48,7 +49,7 @@ function missingToolIssue(tool, opts = {}) {
         tool,
         platform,
         manager,
-        summary: `${label} was not found on PATH. WPaper cannot compile this paper until it is installed and visible to VS Code.`,
+        summary: `${label} was not found on PATH. WPaper cannot compile this paper until it is installed and visible to ${_host()}.`,
         helpUrl: setupUrl(platform, manager),
     };
 }
@@ -129,7 +130,7 @@ function formatDependencyHelp(issue) {
                     '  1. Install MiKTeX: https://miktex.org/howto/install-miktex',
                     '  2. In MiKTeX Console > Packages, install “latexmk”.',
                     '  3. In MiKTeX Console > Settings > General, set missing packages to “Always”.',
-                    '  4. Restart every VS Code window so the updated PATH is inherited.',
+                    `  4. Restart every ${_host()} window so the updated PATH is inherited.`,
                     '',
                     'Alternative: install TeX Live for Windows:',
                     '  https://tug.org/texlive/quickinstall.html',
@@ -141,7 +142,7 @@ function formatDependencyHelp(issue) {
                     issue.tool === 'latexmk'
                         ? '  Open MiKTeX Console > Packages, search for “latexmk”, and install it.'
                         : `  Open MiKTeX Console > Packages and install/repair the component providing “${issue.tool}”.`,
-                    '  In Settings > General, set missing packages to “Always”, apply updates, then restart VS Code.',
+                    `  In Settings > General, set missing packages to “Always”, apply updates, then restart ${_host()}.`,
                 );
             } else {
                 lines.push(
@@ -149,15 +150,15 @@ function formatDependencyHelp(issue) {
                     issue.tool === 'latexmk'
                         ? '  tlmgr install latexmk'
                         : `  tlmgr install ${enginePackage(issue.tool)}`,
-                    'Then restart every VS Code window so the updated PATH is inherited.',
+                    `Then restart every ${_host()} window so the updated PATH is inherited.`,
                 );
             }
         } else {
             lines.push(
                 `${platformName(issue.platform)} needs a TeX distribution containing ${issue.tool}.`,
                 issue.platform === 'darwin'
-                    ? 'Install or update MacTeX, then restart VS Code: https://tug.org/mactex/'
-                    : 'Install or update TeX Live with your system package manager, then restart VS Code.',
+                    ? `Install or update MacTeX, then restart ${_host()}: https://tug.org/mactex/`
+                    : `Install or update TeX Live with your system package manager, then restart ${_host()}.`,
             );
         }
     } else if (issue.kind === 'missing-tex-file') {
@@ -173,7 +174,7 @@ function formatDependencyHelp(issue) {
                 'Then install the package name printed by that search:',
                 '  tlmgr install <package-name>',
                 '',
-                'Restart VS Code after changing a TeX installation or PATH, then compile again.',
+                `Restart ${_host()} after changing a TeX installation or PATH, then compile again.`,
             );
         } else {
             lines.push(

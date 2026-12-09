@@ -34,7 +34,8 @@ const { toolAnnotations } = require('./tool-annotations');
 const auth = require('./auth');
 const { checkToolArguments, unknownParameterMessage } = require('./param-check');
 
-const DEFAULT_PORT  = 27182;
+const mesh          = require('./mesh');
+const DEFAULT_PORT  = mesh.PRIMARY_PORT;  // 27182, or WOLFBOOK_MCP_PORT for an isolated mesh
 const PORT_RANGE    = 20;  // try DEFAULT_PORT … DEFAULT_PORT+PORT_RANGE if busy
 const OPERATION_WAIT_MS  = 300000;  // return control to the model every 5 minutes
 const OPERATION_FAST_WAIT_MS = 2000; // complete quick calls inline; return a handle for slow work
@@ -534,7 +535,7 @@ class WolframMCPServer {
      */
     startAsPrimary(primaryPort) {
         this._secondary = false;
-        return this._startListening(primaryPort || 27182);
+        return this._startListening(primaryPort || DEFAULT_PORT);
     }
 
     /**
@@ -629,6 +630,7 @@ class WolframMCPServer {
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ status: 'ok', tools: this._schemas.length, port: this._port, clientId: this._ownClientId,
                 version: _serverVersion, protocolVersions: MCP_PROTOCOL_VERSIONS,
+                ...mesh.meshInfo(),
                 socket: this.socketPath,
                 endpoints: { full: '/sse', economy: '/sse/economy',
                     streamable: '/mcp', streamableEconomy: '/mcp/economy' } }));
@@ -652,6 +654,15 @@ class WolframMCPServer {
         req.on('end', () => {
             try {
                 const info = JSON.parse(body);
+                // Hosts are versioned independently (VS Code extension, desktop app):
+                // refuse a worker that speaks another mesh protocol, naming both versions.
+                const refusal = mesh.incompatibility(info);
+                if (refusal) {
+                    this._workers.delete(info.clientId);
+                    res.writeHead(409, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({ code: 'mesh-protocol-mismatch', message: refusal, ...mesh.meshInfo() }));
+                    return;
+                }
                 if (info.clientId && info.clientId !== this._ownClientId) {
                     this._workers.set(info.clientId, {
                         port:      info.port,
@@ -2775,6 +2786,12 @@ function resolveNodeBinary() {
     if (!process.versions.electron) {
         return process.execPath;  // already a plain node process
     }
+    // The Wolfbook desktop app ships a launcher that runs its own Electron as Node, so
+    // agents' stdio bridge never needs a system Node there. VS Code has none (null).
+    try {
+        const launcher = require('../host').nodeLauncher();
+        if (launcher) return launcher;
+    } catch {}
     // Inside Electron: look for a 'node' sibling next to the Electron binary
     const dir = path.dirname(process.execPath);
     const candidates = [
@@ -2885,6 +2902,7 @@ function _isManagedWolfbookEntry(entry) {
  *  @param {string[]} [_workspacePaths] Retained for call-site compatibility.
  */
 function writeClaudeConfig(bridgePath, nodeBin, home, port, _workspacePaths) {
+    if (_isolatedRealHome(home)) return { configPaths: [], bridgePath, nodeBin, skipped: true, reason: 'isolated mesh (WOLFBOOK_MCP_PORT)' };   // isolated test mesh: never touch the user's agent configs
     home = home || process.env.HOME || process.env.USERPROFILE || '~';
     const mcpEntry = { command: nodeBin, args: [bridgePath] };
     const results = [];
@@ -2971,6 +2989,7 @@ function writeClaudeConfig(bridgePath, nodeBin, home, port, _workspacePaths) {
  * @returns {{repaired: string[], checked: number}}
  */
 function repairStaleClaudeConfigs(bridgePath, nodeBin, home) {
+    if (_isolatedRealHome(home)) return { repaired: [], checked: 0 };   // isolated test mesh: never touch the user's agent configs
     home = home || process.env.HOME || process.env.USERPROFILE || '~';
     const claudeJsonPath = path.join(home, '.claude.json');
     const out = { repaired: [], checked: 0 };
@@ -3038,6 +3057,7 @@ function repairStaleClaudeConfigs(bridgePath, nodeBin, home) {
  *  Returns true when a write is needed.
  */
 function needsConfigUpdate(bridgePath, nodeBin, _workspacePaths, home) {
+    if (_isolatedRealHome(home)) return false;   // isolated test mesh: never touch the user's agent configs
     home = home || process.env.HOME || process.env.USERPROFILE || '~';
 
     // Check Claude Desktop config
@@ -3076,6 +3096,7 @@ function needsConfigUpdate(bridgePath, nodeBin, _workspacePaths, home) {
  *  Returns { updated: bool, configPath: string }.
  */
 function writeAntigravityConfig(bridgePath, nodeBin) {
+    if (_isolatedRealHome(undefined)) return { skipped: true, reason: 'isolated mesh (WOLFBOOK_MCP_PORT)', configPaths: [], updated: {}, skillPaths: {} };   // isolated test mesh: never touch the user's agent configs
     const home = process.env.HOME || process.env.USERPROFILE || '~';
     const configPath = path.join(home, '.gemini', 'antigravity', 'mcp_config.json');
     try {
@@ -3094,6 +3115,7 @@ function writeAntigravityConfig(bridgePath, nodeBin) {
 
 /** Returns true if the Antigravity config needs updating. */
 function needsAntigravityConfigUpdate(bridgePath, nodeBin) {
+    if (_isolatedRealHome(undefined)) return false;   // isolated test mesh: never touch the user's agent configs
     const home = process.env.HOME || process.env.USERPROFILE || '~';
     const configPath = path.join(home, '.gemini', 'antigravity', 'mcp_config.json');
     try {
@@ -3169,8 +3191,13 @@ function claudeSciencePlan(nodeBin, homeOverride, opts = {}) {
     }
     const bridgeDir = path.join(home, '.wolfbook', 'mcp');
     const readPaths = [bridgeDir];
-    // node lives in <root>/bin/node; the whole install root is harmless to read.
-    if (_isUnder(node, home)) readPaths.push(path.dirname(path.dirname(node)));
+    // node lives in <root>/bin/node; the whole install root is harmless to read. The
+    // Wolfbook app's launcher (…/Wolfbook.app/Contents/Resources/app/bin/wolfbook-node)
+    // execs the bundle's own binary, so there the whole .app must be readable.
+    if (_isUnder(node, home)) {
+        const bundle = /^(.*?\.app)(\/|$)/.exec(node);
+        readPaths.push(bundle ? bundle[1] : path.dirname(path.dirname(node)));
+    }
     return {
         node,
         bridge: path.join(bridgeDir, 'stdio-bridge.js'),
@@ -3182,16 +3209,56 @@ function claudeSciencePlan(nodeBin, homeOverride, opts = {}) {
     };
 }
 
-/** Copy the (self-contained) bridge to the plan's stable path when it differs. */
-function installClaudeScienceBridge(bridgePath, plan) {
+/**
+ * An isolated mesh (WOLFBOOK_MCP_PORT: tests, the desktop app's smoke test) must never
+ * rewrite the user's real agent configs — a throwaway build would leave Claude Code,
+ * Claude Desktop and Codex pointing at a bridge that is deleted minutes later. Calls
+ * that name an explicit home other than the real one (tests) still write.
+ */
+function _isolatedRealHome(home) {
+    if (!mesh.ISOLATED) return false;
+    return !home || path.resolve(home) === path.resolve(require('os').homedir());
+}
+
+function _standalone() {
+    try { return require('../host').isStandalone(); } catch (_) { return false; }
+}
+
+/** "2.10.3" → [2,10,3]; anything unparsable sorts lowest. */
+function _versionParts(v) {
+    const m = /^(\d+)\.(\d+)\.(\d+)/.exec(String(v || ''));
+    return m ? [+m[1], +m[2], +m[3]] : [-1, -1, -1];
+}
+function _compareVersions(a, b) {
+    const x = _versionParts(a), y = _versionParts(b);
+    for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] - y[i];
+    return 0;
+}
+
+/**
+ * Copy the (self-contained) bridge to the plan's stable path when it differs.
+ * The copy is shared by every host on the machine (VS Code and the Wolfbook app), each
+ * running its own extension version, and whichever activates last would win. So the copy
+ * records the version that wrote it (stdio-bridge.version) and is never replaced by an
+ * OLDER extension. Pass `version` to override the running extension's version (tests).
+ */
+function installClaudeScienceBridge(bridgePath, plan, version) {
+    const ours = version || require('./mesh').extensionVersion();
+    const versionFile = path.join(path.dirname(plan.bridge), 'stdio-bridge.version');
     const src = fs.readFileSync(bridgePath);
     let current = null;
     try { current = fs.readFileSync(plan.bridge); } catch (_) {}
     if (current && current.equals(src)) return false;
+    if (current) {
+        let installed = null;
+        try { installed = fs.readFileSync(versionFile, 'utf8').trim(); } catch (_) {}
+        if (installed && _compareVersions(installed, ours) > 0) return false;
+    }
     fs.mkdirSync(path.dirname(plan.bridge), { recursive: true });
     const tmp = plan.bridge + '.wolfbook.tmp';
     fs.writeFileSync(tmp, src, { mode: 0o644 });
     fs.renameSync(tmp, plan.bridge);
+    try { fs.writeFileSync(versionFile, ours + '\n', { mode: 0o644 }); } catch (_) {}
     return true;
 }
 
@@ -3361,6 +3428,7 @@ function _installSkillAt(skillPath) {
 
 /** Install/update Wolfbook routing for every explicitly supported skill host. */
 function installAgentSkills(home) {
+    if (_isolatedRealHome(home)) return { skipped: true, reason: 'isolated mesh (WOLFBOOK_MCP_PORT)', configPaths: [], updated: {}, skillPaths: {} };   // isolated test mesh: never touch the user's agent configs
     const skillPaths = getAgentSkillPaths(home);
     const updated = {};
     // codex and rooCode intentionally share the same cross-agent target.
@@ -3378,6 +3446,7 @@ function installAgentSkills(home) {
 
 /** Returns true when any supported agent's skill copy is missing or stale. */
 function needsAgentSkillsInstall(home) {
+    if (_isolatedRealHome(home)) return false;   // isolated test mesh: never touch the user's agent configs
     const skillPaths = getAgentSkillPaths(home);
     return ['claudeCode', 'codex', 'cline', 'antigravity']
         .some(key => !_skillTargetCurrent(skillPaths[key]));
@@ -3385,6 +3454,7 @@ function needsAgentSkillsInstall(home) {
 
 // Backward-compatible wrappers retained for existing command/tests.
 function installAntigravitySkill(home) {
+    if (_isolatedRealHome(home)) return { skipped: true, reason: 'isolated mesh (WOLFBOOK_MCP_PORT)', configPaths: [], updated: {}, skillPaths: {} };   // isolated test mesh: never touch the user's agent configs
     const skillPath = getAgentSkillPaths(home).antigravity;
     try { return { updated: _installSkillAt(skillPath), skillPath }; }
     catch (e) {
@@ -3420,6 +3490,9 @@ function _clineConfigPath() {
  *  Returns { updated: bool, configPath: string, skipped: bool }.
  */
 function writeClineConfig(bridgePath, nodeBin) {
+    if (_isolatedRealHome(undefined)) return { skipped: true, reason: 'isolated mesh (WOLFBOOK_MCP_PORT)', configPaths: [], updated: {}, skillPaths: {} };   // isolated test mesh: never touch the user's agent configs
+    // Cline/Roo live in VS Code's own Code/User folder: not the desktop app's business.
+    if (_standalone()) return { skipped: true, reason: 'standalone app' };
     const configPath = _clineConfigPath();
     // Only write if the Cline extension storage directory exists — don't create it for non-users
     const dir = path.dirname(configPath);
@@ -3451,6 +3524,9 @@ function writeClineConfig(bridgePath, nodeBin) {
 
 /** Returns true if the Cline config needs writing (entry missing or stale). */
 function needsClineConfigUpdate(bridgePath, nodeBin) {
+    if (_isolatedRealHome(undefined)) return false;   // isolated test mesh: never touch the user's agent configs
+    // Cline/Roo live in VS Code's own Code/User folder: not the desktop app's business.
+    if (_standalone()) return false;
     const configPath = _clineConfigPath();
     // If the directory doesn't exist Cline isn't installed — nothing to update
     if (!fs.existsSync(path.dirname(configPath))) return false;
@@ -3503,6 +3579,9 @@ function _rooEntryTransportCurrent(entry, bridgePath, nodeBin) {
  *  Returns { updated: bool, configPath: string, skipped: bool }.
  */
 function writeRooCodeConfig(bridgePath, nodeBin, homeOverride) {
+    if (_isolatedRealHome(homeOverride)) return { skipped: true, reason: 'isolated mesh (WOLFBOOK_MCP_PORT)', configPaths: [], updated: {}, skillPaths: {} };   // isolated test mesh: never touch the user's agent configs
+    // Cline/Roo live in VS Code's own Code/User folder: not the desktop app's business.
+    if (_standalone()) return { skipped: true, reason: 'standalone app' };
     const configPath = _rooCodeConfigPath(homeOverride);
     const dir = path.dirname(configPath);
     if (!fs.existsSync(dir)) {
@@ -3550,6 +3629,9 @@ function writeRooCodeConfig(bridgePath, nodeBin, homeOverride) {
 
 /** Returns true if the Roo Code config needs writing (entry missing or stale). */
 function needsRooCodeConfigUpdate(bridgePath, nodeBin, homeOverride) {
+    if (_isolatedRealHome(homeOverride)) return false;   // isolated test mesh: never touch the user's agent configs
+    // Cline/Roo live in VS Code's own Code/User folder: not the desktop app's business.
+    if (_standalone()) return false;
     const configPath = _rooCodeConfigPath(homeOverride);
     if (!fs.existsSync(path.dirname(configPath))) return false;
     try {

@@ -5612,6 +5612,8 @@ function _invokeParticipantTool(name, input, toolInvocationToken, token) {
 function registerChatParticipant(context, getController) {
     // Guard: chat API may not be available in older VS Code versions
     if (!vscode.chat || !vscode.chat.createChatParticipant) return;
+    // The desktop app has the chat API but no chat models: @wolfbook would be a dead end.
+    if (require('../host').isStandalone()) return;
 
     const participant = vscode.chat.createChatParticipant('wolfbook.wolfbook', async (request, ctx, stream, token) => {
         // ── Clear stale Copilot Edits session state ──────────────────────────
@@ -5813,6 +5815,7 @@ function inferMode(toolNames, hadErrors) {
 // ---------------------------------------------------------------------------
 function registerWolfteamParticipant(context, getController) {
     if (!vscode.chat || !vscode.chat.createChatParticipant) return;
+    if (require('../host').isStandalone()) return;   // no chat models in the desktop app
 
     // Load system prompt once at registration time
     let WOLFTEAM_SYSTEM_PROMPT;

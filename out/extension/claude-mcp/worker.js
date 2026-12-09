@@ -27,8 +27,9 @@ const net      = require('net');
 const crypto   = require('crypto');
 const registry = require('./registry');
 
-const PRIMARY_PORT       = 27182;
-const WORKER_BASE_PORT   = 27183;
+const mesh             = require('./mesh');
+const PRIMARY_PORT       = mesh.PRIMARY_PORT;      // 27182 unless WOLFBOOK_MCP_PORT isolates the mesh
+const WORKER_BASE_PORT   = mesh.WORKER_BASE_PORT;
 const WORKER_PORT_RANGE  = 100;
 const HEALTH_INTERVAL_MS = 5000;
 const HEALTH_FAIL_MAX    = 3;
@@ -58,6 +59,8 @@ class WorkerServer {
         this._healthFailCount = 0;
         this._electionInProgress = false;
         this._onPromotedCb = null;       // async () => void — set by extension.js
+        this._onRefusedCb = null;        // (message) => void — primary speaks another mesh protocol
+        this.refusal = null;             // that message while it holds; null when registered
         this.getMcpServer = null;         // live server getter; survives promotion
     }
 
@@ -81,6 +84,20 @@ class WorkerServer {
      *  become the new primary.  The callback receives no arguments; extension.js
      *  uses the captured scope to build the new WolframMCPServer. */
     onPromoted(cb) { this._onPromotedCb = cb; }
+
+    /** Callback for a primary that refuses this window (different mesh protocol). Called
+     *  once per distinct refusal; registration is retried, so it clears when either side
+     *  is updated. */
+    onRefused(cb) { this._onRefusedCb = cb; }
+
+    _setRefusal(message) {
+        if (message === this.refusal) return;
+        this.refusal = message;
+        if (message) {
+            console.warn(`[Wolfbook MCP] ${message}`);
+            try { this._onRefusedCb?.(message); } catch {}
+        }
+    }
 
     /** Start the worker HTTP server, write registry entry, register with primary. */
     async start() {
@@ -154,7 +171,7 @@ class WorkerServer {
         } else if (req.method === 'GET' && url.pathname === '/health') {
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ status: 'ok', clientId: this._clientId, port: this._port,
-                mcp: !!this.getMcpServer, standby: true }));
+                mcp: !!this.getMcpServer, standby: true, ...mesh.meshInfo() }));
         } else if (req.method === 'POST' && url.pathname === '/new-primary') {
             // New primary elected — re-register
             let body = '';
@@ -355,6 +372,7 @@ class WorkerServer {
                 generation: this._registrationGeneration,
                 registeredAt: Date.now(),
                 workspace: (this._clientId.match(/\[([^\]]+)\]/) || [])[1] || '',
+                ...mesh.meshInfo(),
             });
             const req = http.request({
                 hostname: '127.0.0.1',
@@ -367,7 +385,23 @@ class WorkerServer {
                     ...require('./auth').authHeaders(),
                 },
                 timeout: 2000,
-            }, res => { clearTimeout(deadline); res.resume(); resolve(); });
+            }, res => {
+                clearTimeout(deadline);
+                if (res.statusCode === 409) {
+                    let buf = '';
+                    res.setEncoding('utf8');
+                    res.on('data', d => { buf += d; });
+                    res.on('end', () => {
+                        let msg = null;
+                        try { msg = JSON.parse(buf).message; } catch {}
+                        this._setRefusal(msg || 'Wolfbook MCP: the primary window refused this window (mesh protocol mismatch).');
+                        resolve();
+                    });
+                    return;
+                }
+                if (res.statusCode === 200) this._setRefusal(null);
+                res.resume(); resolve();
+            });
             req.on('error',   () => { clearTimeout(deadline); resolve(); });   // primary may not be up yet — OK
             req.on('timeout', () => { clearTimeout(deadline); req.destroy(); resolve(); });
             req.write(body);
@@ -400,6 +434,9 @@ class WorkerServer {
                                 settled = true;
                                 clearTimeout(deadline);
                                 this._healthFailCount = 0;
+                                // An older primary cannot refuse us itself; check its protocol here.
+                                const why = mesh.incompatibility(json);
+                                if (why) { this._setRefusal(why); return; }
                                 this._registerWithPrimary().catch(() => {});
                                 return;
                             }

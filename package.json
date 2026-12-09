@@ -2700,6 +2700,7 @@
     "chatParticipants": [
       {
         "id": "wolfbook.wolfbook",
+        "when": "!wolfbook.host.standalone",
         "fullName": "Wolfbook",
         "name": "wolfbook",
         "description": "Wolfram Language expert with live kernel access. Reads your notebook, evaluates expressions, edits cells, and debugs code.",
@@ -2738,6 +2739,7 @@
       },
       {
         "id": "wolfbook.team",
+        "when": "!wolfbook.host.standalone",
         "fullName": "Wolfteam — Collaborative Research Assistant",
         "name": "wolfteam",
         "description": "Plan and execute calculations together. Thinks out loud, asks at decision points, tracks progress with a to-do list.",

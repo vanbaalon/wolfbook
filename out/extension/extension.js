@@ -44,6 +44,8 @@ let wolframTmpDir;
 let _activeLspLifecycle = null;
 let implicitTokensDecorationType = vscode.window.createTextEditorDecorationType({});
 async function activate(context) {
+    // One definition of "standalone" (host.js); `when` clauses read this key.
+    vscode.commands.executeCommand('setContext', 'wolfbook.host.standalone', require('./host').isStandalone());
     _windowClosing = false;
     // Resolve the diagnostic-log root before anything can write. Logs go to
     // globalStorage, never the workspace — see utils/log-paths.js.
@@ -1484,7 +1486,8 @@ async function activate(context) {
         onNewClient: _onNewMcpClient,
         isClientBlocked: name => !!_agentRecord()[name]?.blocked,
         // Private Unix socket beside TCP, for sandboxed hosts (Claude Science).
-        socketPath: (() => { try { return require('./claude-mcp/local-socket').localSocketPath(); } catch (_) { return null; } })(),
+        // An isolated mesh (WOLFBOOK_MCP_PORT, tests) never takes the shared socket.
+        socketPath: (() => { try { return require('./claude-mcp/mesh').ISOLATED ? null : require('./claude-mcp/local-socket').localSocketPath(); } catch (_) { return null; } })(),
     };
     let   _mcpServer = new WolframMCPServer(_toolMap, _mcpSchema, _mcpExposureOptions);
 
@@ -1598,7 +1601,7 @@ async function activate(context) {
             `**Wolfbook MCP Control Room**  \n` +
             `Live agents, kernels, background work and notebook changes.  \n` +
             `Local endpoint: \`127.0.0.1:${port}\`  \n` +
-            `${secondary ? 'Connected through the primary VS Code window.' : 'Hosted by this VS Code window.'}  \n\n` +
+            `${secondary ? 'Connected through the primary Wolfbook window.' : `Hosted by this ${require('./host').hostName()} window.`}  \n\n` +
             `Click to open.`
         );
         _mcpControlRoomItem.show();
@@ -1626,7 +1629,7 @@ async function activate(context) {
         if (_nodeBin === 'node' && !context.globalState.get('wolfbook.nodeMissingNoticeSeen')) {
             setTimeout(() => {
                 vscode.window.showWarningMessage(
-                    'Wolfbook MCP: Node.js not found. AI agent tools (Claude Code, Cline, Roo Code) need Node.js to connect — install it from nodejs.org, then reload VS Code.',
+                    `Wolfbook MCP: Node.js not found. AI agent tools (Claude Code, Cline, Roo Code) need Node.js to connect — install it from nodejs.org, then reload ${require('./host').hostName()}.`,
                     'Open nodejs.org', 'Reload Window', 'Dismiss'
                 ).then(choice => {
                     if (choice === 'Open nodejs.org') vscode.env.openExternal(vscode.Uri.parse('https://nodejs.org/en/download'));
@@ -1734,6 +1737,9 @@ async function activate(context) {
         ws.requireAuth = _mcpRequireToken;
         ws.getMcpServer = () => _mcpServer;
         ws.updateNotebooks(_getOpenNbPaths());
+        // A primary from an incompatible Wolfbook (e.g. an old VS Code extension next to a
+        // new desktop app) refuses this window: say so once, without blocking anything.
+        ws.onRefused(message => { vscode.window.showWarningMessage(message); });
         ws.onPromoted(async () => {
             devLog(LOG_CHANNELS.EXTENSION, '[Wolfbook MCP] Election won — promoting to primary');
             try {
@@ -1904,7 +1910,7 @@ async function activate(context) {
         if (!nodeCheck.ok) {
             const choice = await vscode.window.showErrorMessage(
                 `Cannot configure MCP: Node.js not found or not working (${nodeCheck.error}). ` +
-                `Install Node.js from nodejs.org, then reload VS Code and try again.`,
+                `Install Node.js from nodejs.org, then reload ${require('./host').hostName()} and try again.`,
                 'Open nodejs.org', 'Reload Window'
             );
             if (choice === 'Open nodejs.org') vscode.env.openExternal(vscode.Uri.parse('https://nodejs.org/en/download'));
@@ -1962,7 +1968,7 @@ async function activate(context) {
             context.globalState.update('wolfbook.nodeMissingNoticeSeen', false);
             const choice = await vscode.window.showErrorMessage(
                 `Cannot configure MCP: Node.js not found or not working (${nodeCheck.error}). ` +
-                `Install Node.js from nodejs.org, then reload VS Code and try again.`,
+                `Install Node.js from nodejs.org, then reload ${require('./host').hostName()} and try again.`,
                 'Open nodejs.org', 'Reload Window'
             );
             if (choice === 'Open nodejs.org') vscode.env.openExternal(vscode.Uri.parse('https://nodejs.org/en/download'));
